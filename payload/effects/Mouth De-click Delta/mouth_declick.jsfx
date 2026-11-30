@@ -1,0 +1,615 @@
+desc:Mouth De-click Delta v1 (2 layers, "Difference" listening)
+//author: Samahita
+//license: MIT
+//tags: restoration de-click declick mouth click voice
+//
+// Layer 1 (mouth clicks): low/high split (linear-phase FIR), detection of
+//   short high-frequency jumps (> 4 kHz) vs a 50 ms median, decision on the
+//   high-band crest, protection of consonant attacks, high-band repair:
+//   pitch-period fill (vowels) or AR interpolation + texture (LSAR,
+//   Godsill & Rayner), level matched to the surrounding 5 ms.
+// Layer 2 ("crackle"): micro-impulses > 6 kHz, repairs of 1.5 ms max.
+// Latency ~100 ms, compensated by REAPER. No repair: output = input.
+
+slider1:5.5<0,10,0.1>-Sensitivity
+slider2:100<0,100,1>-Consonant protection (%)
+slider3:5<0,10,0.1>-Crackle (layer 2, 0 = off)
+slider4:1500<800,3000,10>-Split frequency (Hz)
+slider5:2.5<0,6,0.1>-Click widening (ms)
+slider6:0<0,1,1{Audio,Difference}>-Monitor
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+@init
+// ---------------- memory ----------------
+RSZ = 32768; MASK = RSZ - 1;
+NRING = 20; CHS = NRING * RSZ;
+oX = 0;      oLO1 = RSZ;     oHI1 = 2*RSZ;  oY1 = 3*RSZ;  oE4 = 4*RSZ;  oEH = 5*RSZ;  oM4 = 6*RSZ;  oMH = 7*RSZ;  oQ4 = 8*RSZ;  oQH = 9*RSZ;
+oX2 = 10*RSZ;  oLO2 = 11*RSZ;  oHI2 = 12*RSZ; oY2 = 13*RSZ; oE7 = 14*RSZ; oEH2 = 15*RSZ; oM7 = 16*RSZ; oMH2 = 17*RSZ; oQ7 = 18*RSZ; oQH2 = 19*RSZ;
+FLG  = 2 * CHS;            // repair flags (1 = layer 1, 2 = layer 2)
+STB  = FLG + RSZ;            // per-channel state (2 x 128)
+FIR1 = STB + 256;          // FIR coefficients (<= 1024)
+FIR2 = FIR1 + 1024;
+SEG  = FIR2 + 1024;        // LSAR segment (<= 8192)
+EK   = SEG + 8192;
+LB   = EK + 8192;          // banded Cholesky (<= 2048 x 33)
+RHS  = LB + 70000;
+ZV   = RHS + 4096;
+XV   = ZV + 4096;
+VV   = XV + 4096;
+XI   = VV + 4096;
+TMP  = XI + 4096;          // medians (<= 8192)
+FRM  = TMP + 8192;         // frame (<= 8192)
+RR   = FRM + 8192;  AA = RR + 128;  TT = AA + 128;  CC = TT + 128;  ACF = CC + 128;
+FILL = ACF + 128;          // fill (<= 4096)
+CO4a = FILL + 4096; CO4b = CO4a + 8; CO7a = CO4b + 8; CO7b = CO7a + 8;
+NCOL = 1000;
+HIST = CO7b + 8;           // display history : NCOL x 4
+MEND = HIST + NCOL * 4;
+memset(0, 0, MEND);
+
+tiny = 0.000000000001;
+
+// ---------------- constants (scaled to sample rate) ----------------
+function ms(x) ( floor(x * 0.001 * srate + 0.5); );
+G1 = floor(127 * srate / 48000 + 0.5);  G2 = floor(63 * srate / 48000 + 0.5);
+env1 = ms(0.5);  env1h = floor(env1 / 2);  gd4 = max(1, ms(0.08));
+medhalf1 = ms(25);  hop1 = ms(2.5);  dec1 = max(1, floor(4 * srate / 48000 + 0.5));
+merge1 = ms(2);  maxlen1 = ms(20);  ctx1 = ms(12);  p1 = 32;
+nbw = ms(30);  po1 = ms(2);  po2 = ms(15);  n5 = ms(5);  xf1 = ms(0.5);
+fr = ms(30);  frh = floor(fr / 2);  lmin = floor(srate / 400);  lmax = floor(srate / 70);  LBP = n5;
+env2 = ms(0.25);  env2h = floor(env2 / 2);  gd7 = max(1, ms(0.04));
+medhalf2 = ms(2.5);  hop2 = ms(0.5);  dec2 = max(1, floor(2 * srate / 48000 + 0.5));
+merge2 = ms(0.3);  widen2 = max(1, merge2);  maxlen2 = ms(1.5);  ctx2 = ms(3);  p2 = 16;  nf2 = max(2, floor(0.0002 * srate));
+widenmax = ms(6);
+LAG1 = G1 + env1h + medhalf1 + hop1 + widenmax + 8;
+LAG2 = G2 + env2h + medhalf2 + hop2 + widen2 + ctx2 + nf2 + 8;
+L1 = ms(85);  L2 = ms(14);  LT = L1 + L2;
+colstep = floor(srate / 100);
+
+// ---------------- filters ----------------
+function hpco(c, f, q) local(w, cw, al, a0) (
+  w = 2 * $pi * f / srate; cw = cos(w); al = sin(w) / (2 * q); a0 = 1 + al;
+  c[0] = (1 + cw) / 2 / a0; c[1] = -(1 + cw) / a0; c[2] = c[0]; c[3] = -2 * cw / a0; c[4] = (1 - al) / a0;
+);
+hpco(CO4a, 4000, 0.5412); hpco(CO4b, 4000, 1.3066);
+hpco(CO7a, 7000, 0.5412); hpco(CO7b, 7000, 1.3066);
+
+function bqm(x, s, c) local(y) (
+  y = c[0] * x + c[1] * s[0] + c[2] * s[1] - c[3] * s[2] - c[4] * s[3];
+  s[1] = s[0]; s[0] = x; s[3] = s[2]; s[2] = y;
+  y;
+);
+
+function i0(x) local(s, t, k) ( s = 1; t = 1; k = 1; loop(30, t *= sqr(x / (2 * k)); s += t; k += 1;); s; );
+
+// linear-phase FIR low-pass (Kaiser, beta 6), unity DC gain
+function design_lp(buf, G, fc) local(N, i, m, wc, den, sum, h) (
+  N = 2 * G + 1; wc = fc / srate; den = i0(6); sum = 0;
+  i = 0; loop(N,
+    m = i - G;
+    h = m == 0 ? 2 * wc : sin(2 * $pi * wc * m) / ($pi * m);
+    h *= i0(6 * sqrt(max(0, 1 - sqr(m / G)))) / den;
+    buf[i] = h; sum += h; i += 1;
+  );
+  i = 0; loop(N, buf[i] /= sum; i += 1;);
+);
+design_lp(FIR2, G2, 6000);
+
+// ---------------- utilities ----------------
+function qsel(b, n, k) local(lo, hi, i, j, piv, t) (
+  lo = 0; hi = n - 1;
+  while (lo < hi ? (
+    piv = b[floor((lo + hi) / 2)]; i = lo; j = hi;
+    while (i <= j ? (
+      while (b[i] < piv ? (i += 1; 1) : 0);
+      while (b[j] > piv ? (j -= 1; 1) : 0);
+      i <= j ? (t = b[i]; b[i] = b[j]; b[j] = t; i += 1; j -= 1;);
+      1) : 0);
+    k <= j ? hi = j : (k >= i ? lo = i : (lo = k; hi = k;));
+    1) : 0);
+  b[k];
+);
+
+function medring(base, c, half, dec) local(n, j) (
+  n = 0; j = c - half;
+  while (j < c + half ? (TMP[n] = base[j & MASK]; n += 1; j += dec; 1) : 0);
+  qsel(TMP, n, floor(n / 2));
+);
+
+// running median computed at centre c, interpolated from the previous centre
+function med_update(E, M, sp, c, half, dec) local(v, pc, pv, j) (
+  v = medring(E, c, half, dec);
+  pc = sp[0]; pv = sp[1];
+  sp[2] == 0 || c - pc > 4 * half ? (
+    M[c & MASK] = v;
+  ) : (
+    j = pc + 1; loop(c - pc, M[j & MASK] = pv + (v - pv) * (j - pc) / (c - pc); j += 1;);
+  );
+  sp[0] = c; sp[1] = v; sp[2] = 1;
+);
+
+function msq(base, s, n) local(a, i) ( a = 0; i = 0; loop(n, a += sqr(base[(s + i) & MASK]); i += 1;); n > 0 ? a / n : 0; );
+function msql(b, n) local(a, i) ( a = 0; i = 0; loop(n, a += sqr(b[i]); i += 1;); n > 0 ? a / n : 0; );
+function gauss() local(u1, u2) ( u1 = max(rand(1), 0.000000001); u2 = rand(1); sqrt(-2 * log(u1)) * cos(2 * $pi * u2); );
+
+// ---------------- LSAR (AR interpolation, banded solver) ----------------
+function seg_acf(st, en, p) local(len, t, lag, acc) (
+  len = en - st;
+  len > p + 1 ? (
+    t = 0; loop(len, FRM[t] = SEG[st + t] * (0.5 - 0.5 * cos(2 * $pi * t / (len - 1))); t += 1;);
+    lag = 0; loop(p + 1,
+      acc = 0; t = 0; loop(len - lag, acc += FRM[t] * FRM[t + lag]; t += 1;);
+      RR[lag] += acc; lag += 1;
+    );
+  );
+);
+
+function levinson(p) local(i, j, acc, kk, err) (
+  err = RR[0];
+  i = 1; loop(p,
+    acc = RR[i]; j = 1; loop(i - 1, acc -= AA[j] * RR[i - j]; j += 1;);
+    kk = err > tiny ? acc / err : 0;
+    j = 1; loop(i - 1, TT[j] = AA[j] - kk * AA[i - j]; j += 1;);
+    j = 1; loop(i - 1, AA[j] = TT[j]; j += 1;);
+    AA[i] = kk; err *= (1 - kk * kk);
+    i += 1;
+  );
+);
+
+function lsar(N, s0, e0, p) local(nz, i, d, k, j, acc, kmin, se, cnt, v, P1)
+(
+  nz = e0 - s0; P1 = p + 1;
+  memset(RR, 0, P1);
+  seg_acf(0, s0, p); seg_acf(e0, N, p);
+  RR[0] <= tiny ? (
+    i = 0; loop(nz, SEG[s0 + i] = 0; i += 1;);
+  ) : (
+    RR[0] *= 1.001;
+    memset(AA, 0, P1); levinson(p);
+    CC[0] = 1; i = 1; loop(p, CC[i] = -AA[i]; i += 1;);
+    d = 0; loop(P1, acc = 0; k = 0; loop(P1 - d, acc += CC[k] * CC[k + d]; k += 1;); ACF[d] = acc; d += 1;);
+    // prediction error with missing samples set to zero
+    i = 0; loop(N,
+      acc = 0; k = 0;
+      loop(min(p, i) + 1, j = i - k; v = (j >= s0 && j < e0) ? 0 : SEG[j]; acc += CC[k] * v; k += 1;);
+      EK[i] = acc; i += 1;
+    );
+    i = 0; loop(nz, acc = 0; k = 0; loop(P1, acc += CC[k] * EK[s0 + i + k]; k += 1;); RHS[i] = -acc; i += 1;);
+    // banded Cholesky : LB[i*P1 + d] = L[i][i-d]
+    i = 0; loop(nz,
+      d = min(i, p);
+      loop(min(i, p) + 1,
+        j = i - d;
+        acc = ACF[d] + (d == 0 ? 0.000000001 : 0);
+        kmin = max(0, i - p);
+        k = kmin; loop(j - kmin, acc -= LB[i * P1 + (i - k)] * LB[j * P1 + (j - k)]; k += 1;);
+        d == 0 ? LB[i * P1] = sqrt(max(acc, 0.000000000000000001)) : LB[i * P1 + d] = acc / LB[j * P1];
+        d -= 1;
+      );
+      i += 1;
+    );
+    i = 0; loop(nz, acc = RHS[i]; d = 1; loop(min(i, p), acc -= LB[i * P1 + d] * ZV[i - d]; d += 1;); ZV[i] = acc / LB[i * P1]; i += 1;);
+    i = nz - 1; loop(nz, acc = ZV[i]; d = 1; loop(min(nz - 1 - i, p), acc -= LB[(i + d) * P1 + d] * XV[i + d]; d += 1;); XV[i] = acc / LB[i * P1]; i -= 1;);
+    // posterior sampling: natural texture (avoids dull fills)
+    cnt = 0;
+    i = p; loop(max(0, s0 - p), TMP[cnt] = abs(EK[i]); cnt += 1; i += 1;);
+    i = e0 + p; loop(max(0, N - e0 - p), TMP[cnt] = abs(EK[i]); cnt += 1; i += 1;);
+    se = cnt > 0 ? 1.4826 * qsel(TMP, cnt, floor(cnt / 2)) : 0;
+    i = 0; loop(nz, XI[i] = gauss(); i += 1;);
+    i = nz - 1; loop(nz, acc = XI[i]; d = 1; loop(min(nz - 1 - i, p), acc -= LB[(i + d) * P1 + d] * VV[i + d]; d += 1;); VV[i] = acc / LB[i * P1]; i -= 1;);
+    i = 0; loop(nz, SEG[s0 + i] = XV[i] + se * VV[i]; i += 1;);
+  );
+);
+
+// ---------------- voice pitch ----------------
+function pitch(base, k) local(st, i, T, r, r0, best) (
+  st = k - frh;
+  i = 0; loop(fr, FRM[i] = base[(st + i) & MASK] * (0.5 - 0.5 * cos(2 * $pi * i / (fr - 1))); i += 1;);
+  r0 = 0; i = 0; loop(fr, r0 += FRM[i] * FRM[i]; i += 1;);
+  pT = 0; pV = 0;
+  r0 > tiny ? (
+    best = -1000000000; T = lmin;
+    loop(lmax - lmin,
+      r = 0; i = 0; loop(fr - T, r += FRM[i] * FRM[i + T]; i += 1;);
+      r > best ? (best = r; pT = T;);
+      T += 1;
+    );
+    pV = best / r0;
+  );
+);
+
+function bestper(s, T0) local(T, Tlo, Thi, i, d, na, nb, c, va, vb) (
+  bT = floor(T0); bc = -2;
+  Tlo = floor(T0 * 0.9); Thi = floor(T0 * 1.1);
+  T = Tlo; loop(Thi - Tlo + 1,
+    d = 0; na = 0; nb = 0; i = 0;
+    loop(LBP, va = bHI1[(s - LBP + i) & MASK]; vb = bHI1[(s - LBP - T + i) & MASK]; d += va * vb; na += va * va; nb += vb * vb; i += 1;);
+    c = d / (sqrt(na) * sqrt(nb) + tiny);
+    c > bc ? (bc = c; bT = T;);
+    T += 1;
+  );
+);
+
+// ---------------- layer 1: one event ----------------
+function event1(s, e) local(nn, k, i, mx, v, crest, j4, ok, pre, post, tgt, er, ef, g, r, f, voiced, a, b)
+(
+  nn = e - s;
+  nn <= maxlen1 && nn >= 2 ? (
+    mx = -1; k = s; i = s; loop(nn, v = bEH[i & MASK]; v > mx ? (mx = v; k = i;); i += 1;);
+    crest = 20 * log10((bEH[k & MASK] + tiny) / (bMH[k & MASK] + tiny));
+    j4 = -1000; i = s; loop(nn, v = 20 * log10((bE4[i & MASK] + tiny) / (bM4[i & MASK] + tiny)); v > j4 ? j4 = v; i += 1;);
+    (crest >= K1 || (j4 >= Jhi && crest >= Klow)) ? (
+      ok = 1;
+      onset_on ? (
+        pre = msq(bHI1, s - nbw, nbw); post = msq(bHI1, e + po1, po2 - po1);
+        10 * log10((post + tiny) / (pre + tiny)) > onset_db ? ok = 0;
+      );
+      ok ? (
+        tgt = max(sqrt(msq(bHI1, s - n5, n5)), sqrt(msq(bHI1, e, n5)));
+        er = sqrt(msq(bHI1, s, nn));
+        voiced = 0;
+        pitch(bLO1, k);
+        pV > 0.5 && pT > 0 ? (
+          bestper(s, pT);
+          bc > 0.5 && bT >= 1 ? (
+            i = 0; loop(nn, r = i / (nn - 1);
+              FILL[i] = bY1[(s - bT + i) & MASK] * (1 - r) + bHI1[(s + bT + i) & MASK] * r; i += 1;);
+            voiced = 1;
+          );
+        );
+        !voiced ? (
+          a = s - ctx1; b = e + ctx1;
+          i = 0; loop(b - a, SEG[i] = bY1[(a + i) & MASK]; i += 1;);
+          lsar(b - a, ctx1, ctx1 + nn, p1);
+          i = 0; loop(nn, FILL[i] = SEG[ctx1 + i]; i += 1;);
+        );
+        ef = sqrt(msql(FILL, nn)) + tiny;
+        g = min(tgt / ef, er / ef);
+        i = 0; loop(nn, FILL[i] *= g; i += 1;);
+        f = min(xf1, floor(nn / 4));
+        f > 1 ? (
+          i = 0; loop(f, r = i / (f - 1);
+            FILL[i] = bHI1[(s + i) & MASK] * (1 - r) + FILL[i] * r;
+            FILL[nn - f + i] = FILL[nn - f + i] * (1 - r) + bHI1[(e - f + i) & MASK] * r;
+            i += 1;);
+        );
+        i = 0; loop(nn, bY1[(s + i) & MASK] = FILL[i]; i += 1;);
+        FLG[s & MASK] = FLG[s & MASK] | 1;
+        st == STB ? cnt1 += 1;
+      );
+    );
+  );
+);
+
+// ---------------- layer 2: one event ----------------
+function event2(s, e) local(nn, i, a, b, er, tgt, ef, g, f, w)
+(
+  nn = e - s;
+  nn <= maxlen2 && nn >= 2 ? (
+    a = s - ctx2; b = e + ctx2;
+    i = 0; loop(b - a, SEG[i] = bY2[(a + i) & MASK]; i += 1;);
+    lsar(b - a, ctx2, ctx2 + nn, p2);
+    er = sqrt(msq(bHI2, s, nn));
+    i = 0; loop(nn, TMP[i] = bMH2[(s + i) & MASK]; i += 1;);
+    tgt = qsel(TMP, nn, floor(nn / 2));
+    i = 0; loop(nn, FILL[i] = SEG[ctx2 + i]; i += 1;);
+    ef = sqrt(msql(FILL, nn)) + tiny;
+    g = min(tgt / ef, er / ef);
+    f = min(nf2, floor(nn / 3));
+    i = 0; loop(nn,
+      w = 1;
+      f > 1 ? (
+        i < f ? w = 0.5 - 0.5 * cos($pi * i / (f - 1));
+        i >= nn - f ? w = 0.5 - 0.5 * cos($pi * (nn - 1 - i) / (f - 1));
+      );
+      bY2[(s + i) & MASK] = bHI2[(s + i) & MASK] + w * (FILL[i] * g - bHI2[(s + i) & MASK]);
+      i += 1;
+    );
+    FLG[s & MASK] = FLG[s & MASK] | 2;
+    st == STB ? cnt2 += 1;
+  );
+);
+
+// ---------------- scanning (per-channel state machine) ----------------
+function scan1(i) local(j) (
+  j = 20 * log10((bE4[i & MASK] + tiny) / (bM4[i & MASK] + tiny));
+  j > J1 ? (
+    st[45] == 0 ? (st[45] = 1; st[46] = i; st[48] = 0;);
+    st[47] = i;
+    i - st[46] > maxlen1 ? st[48] = 1;
+  ) : (
+    st[45] && i - st[47] > merge1 ? (
+      st[48] == 0 ? event1(st[46] - widen1, st[47] + 1 + widen1);
+      st[45] = 0;
+    );
+  );
+);
+function scan2(i) local(j) (
+  j = 20 * log10((bE7[i & MASK] + tiny) / (bM7[i & MASK] + tiny));
+  j > J2 ? (
+    st[50] == 0 ? (st[50] = 1; st[51] = i; st[53] = 0;);
+    st[52] = i;
+    i - st[51] > maxlen2 ? st[53] = 1;
+  ) : (
+    st[50] && i - st[52] > merge2 ? (
+      st[53] == 0 ? event2(st[51] - widen2, st[52] + 1 + widen2);
+      st[50] = 0;
+    );
+  );
+);
+
+function setbases(ch) local(cb) (
+  cb = ch * CHS; st = STB + ch * 128;
+  bX = cb + oX; bLO1 = cb + oLO1; bHI1 = cb + oHI1; bY1 = cb + oY1; bE4 = cb + oE4; bEH = cb + oEH; bM4 = cb + oM4; bMH = cb + oMH; bQ4 = cb + oQ4; bQH = cb + oQH;
+  bX2 = cb + oX2; bLO2 = cb + oLO2; bHI2 = cb + oHI2; bY2 = cb + oY2; bE7 = cb + oE7; bEH2 = cb + oEH2; bM7 = cb + oM7; bMH2 = cb + oMH2; bQ7 = cb + oQ7; bQH2 = cb + oQH2;
+);
+
+// ---------------- one channel, one sample ----------------
+function chan(x) local(h, q, t1, lo, hv, i, c, m, x2, t2, m2)
+(
+  // ===== layer 1 =====
+  bX[n & MASK] = x;
+  h = bqm(bqm(bqm(bqm(x, st + 0, CO4a), st + 4, CO4b), st + 8, CO4a), st + 12, CO4b);
+  q = h * h; bQ4[n & MASK] = q; st[32] += q - bQ4[(n - env1) & MASK];
+  bE4[(n - env1h - gd4) & MASK] = sqrt(max(st[32], 0) / env1);
+  t1 = n - G1;
+  lo = FIR1[G1] * bX[t1 & MASK];
+  i = 0; loop(G1, lo += FIR1[i] * (bX[(n - i) & MASK] + bX[(n - 2 * G1 + i) & MASK]); i += 1;);
+  hv = bX[t1 & MASK] - lo;
+  bLO1[t1 & MASK] = lo; bHI1[t1 & MASK] = hv; bY1[t1 & MASK] = hv;
+  q = hv * hv; bQH[t1 & MASK] = q; st[33] += q - bQH[(t1 - env1) & MASK];
+  bEH[(t1 - env1h) & MASK] = sqrt(max(st[33], 0) / env1);
+  (n % hop1) == 0 ? (
+    med_update(bE4, bM4, st + 60, n - env1h - gd4 - medhalf1, medhalf1, dec1);
+    med_update(bEH, bMH, st + 64, t1 - env1h - medhalf1, medhalf1, dec1);
+  );
+  L1on ? scan1(n - LAG1);
+  m = n - L1;
+  x2 = bLO1[m & MASK] + bY1[m & MASK];
+
+  // ===== layer 2 (same timeline, index m) =====
+  bX2[m & MASK] = x2;
+  h = bqm(bqm(bqm(bqm(x2, st + 16, CO7a), st + 20, CO7b), st + 24, CO7a), st + 28, CO7b);
+  q = h * h; bQ7[m & MASK] = q; st[34] += q - bQ7[(m - env2) & MASK];
+  bE7[(m - env2h - gd7) & MASK] = sqrt(max(st[34], 0) / env2);
+  t2 = m - G2;
+  lo = FIR2[G2] * bX2[t2 & MASK];
+  i = 0; loop(G2, lo += FIR2[i] * (bX2[(m - i) & MASK] + bX2[(m - 2 * G2 + i) & MASK]); i += 1;);
+  hv = bX2[t2 & MASK] - lo;
+  bLO2[t2 & MASK] = lo; bHI2[t2 & MASK] = hv; bY2[t2 & MASK] = hv;
+  q = hv * hv; bQH2[t2 & MASK] = q; st[35] += q - bQH2[(t2 - env2) & MASK];
+  bEH2[(t2 - env2h) & MASK] = sqrt(max(st[35], 0) / env2);
+  (m % hop2) == 0 ? (
+    med_update(bE7, bM7, st + 68, m - env2h - gd7 - medhalf2, medhalf2, dec2);
+    med_update(bEH2, bMH2, st + 72, t2 - env2h - medhalf2, medhalf2, dec2);
+  );
+  L2on ? scan2(m - LAG2);
+  m2 = m - L2;
+  bLO2[m2 & MASK] + bY2[m2 & MASK];
+);
+
+function update() (
+  d1 = (5 - slider1) * 1.2;   // 5.5 = validated setting (variant F)
+  J1 = 15 + d1; K1 = 18 + d1; Jhi = 18 + d1; Klow = 9 + 0.5 * d1;
+  L1on = 1;
+  onset_on = slider2 > 0; onset_db = 12 + (100 - slider2) * 0.24;
+  L2on = slider3 > 0; J2 = 10 + (5 - slider3) * 1.2;
+  widen1 = min(widenmax, ms(slider5));
+  listen = slider6;
+  slider4 != fsplit ? ( fsplit = slider4; design_lp(FIR1, G1, fsplit); );
+  pdc_delay = LT; pdc_bot_ch = 0; pdc_top_ch = 2;
+);
+
+
+// ---------------- drawing helpers (logical coordinates, sc = Retina) ----------------
+function R(x, y, w, h)  ( gfx_rect(x * sc, y * sc, w * sc, h * sc); );
+function RO(x, y, w, h) ( gfx_rect(x * sc, y * sc, w * sc, h * sc, 0); );
+function L(x1, y1, x2, y2) ( gfx_line(x1 * sc, y1 * sc, x2 * sc, y2 * sc, 1); );
+function mv(x, y)       ( gfx_x = x * sc; gfx_y = y * sc; );
+function msr(s)         ( gfx_measurestr(s, mw, mh); mw /= sc; mh /= sc; );
+function setc(r, g, b, a) ( gfx_r = r; gfx_g = g; gfx_b = b; gfx_a = a; );
+function clamp(v, lo, hi) ( min(hi, max(lo, v)); );
+function inrect(x, y, w, h) ( mxx >= x && mxx < x + w && myy >= y && myy < y + h; );
+function text_c(x, y, w, s) local(tw) ( msr(s); tw = mw; mv(x + (w - tw) / 2, y); gfx_drawstr(s); );
+function button(x, y, w, h, label, active, hot) local(tw, th) (
+  active ? (hot ? setc(0.85, 0.30, 0.22, 1) : setc(0.86, 0.66, 0.30, 1)) : setc(0.20, 0.22, 0.24, 1);
+  R(x, y, w, h);
+  setc(0.36, 0.38, 0.40, 1); RO(x, y, w, h);
+  active ? setc(0.10, 0.09, 0.07, 1) : setc(0.88, 0.85, 0.78, 1);
+  msr(label); tw = mw; th = mh; mv(x + (w - tw) / 2, y + (h - th) / 2); gfx_drawstr(label);
+  click && inrect(x, y, w, h);
+);
+function valuebox(x, y, w, h, caption, s) (
+  setc(0.11, 0.12, 0.13, 1); R(x, y, w, h);
+  setc(0.36, 0.38, 0.40, 1); RO(x, y, w, h);
+  gfx_setfont(1); setc(0.86, 0.66, 0.30, 1); text_c(x, y + (h - 14) / 2, w, s);
+);
+
+gfx_ext_retina = 1;
+n = -1; fsplit = -1; cnt1 = 0; cnt2 = 0; monocnt = 0; wasmono = 0;
+colpos = 0; colcnt = 0; cmin = 0; cmax = 0; cf1 = 0; cf2 = 0;
+pk0 = pk1 = pkd = 0;
+update();
+
+@slider
+update();
+
+@sample
+n += 1;
+// dual mono (voice): process one channel and copy it; resume immediately if the signal becomes stereo
+spl0 == spl1 ? monocnt += 1 : monocnt = 0;
+monocnt > RSZ ? (
+  setbases(0); o0 = chan(spl0); d0 = bX[(n - LT) & MASK] - o0;
+  o1 = o0; d1s = d0; wasmono = 1;
+) : (
+  wasmono ? ( memcpy(CHS, 0, CHS); memcpy(STB + 128, STB, 128); wasmono = 0; );
+  setbases(0); o0 = chan(spl0); d0 = bX[(n - LT) & MASK] - o0;
+  setbases(1); o1 = chan(spl1); d1s = bX[(n - LT) & MASK] - o1;
+);
+listen ? (spl0 = d0; spl1 = d1s;) : (spl0 = o0; spl1 = o1;);
+
+// ----- metering / display -----
+fl = FLG[(n - LT) & MASK]; FLG[(n - LT) & MASK] = 0;
+(fl & 1) ? cf1 = 1; (fl & 2) ? cf2 = 1;
+v = 0.5 * (o0 + o1); v < cmin ? cmin = v; v > cmax ? cmax = v;
+colcnt += 1;
+colcnt >= colstep ? (
+  HIST[colpos * 4] = cmin; HIST[colpos * 4 + 1] = cmax; HIST[colpos * 4 + 2] = cf1; HIST[colpos * 4 + 3] = cf2;
+  colpos = (colpos + 1) % NCOL; colcnt = 0; cmin = cmax = 0; cf1 = cf2 = 0;
+);
+pk0 = max(abs(o0), pk0 * 0.99992); pk1 = max(abs(o1), pk1 * 0.99992);
+pkd = max(max(abs(d0), abs(d1s)), pkd * 0.99985);
+
+@gfx 860 380
+sc = gfx_ext_retina > 1 ? gfx_ext_retina : 1;
+gfx_setfont(1, "Arial", 13 * sc);
+gfx_setfont(2, "Arial", 11 * sc);
+gfx_setfont(3, "Arial", 17 * sc, 'b');
+gfx_setfont(4, "Arial", 12 * sc, 'b');
+
+mxx = mouse_x / sc; myy = mouse_y / sc;
+mdown = mouse_cap & 1; click = mdown && !last_down; fine = (mouse_cap & 8) ? 0.2 : 1;
+frame += 1;
+W = gfx_w / sc; H = gfx_h / sc;
+
+// ----- layout -----
+fy0 = 112; fy1 = 296;                 // fader travel
+fx_s = 26; fx_p = 98; fx_r = 170;    // faders: sensitivity, protection, crackle
+ax = 240;                            // "removed" meter
+dx0 = 292; dy0 = 46; dx1 = W - 150; dy1 = 312;   // display
+rx0 = W - 128;                       // output block
+by = H - 36;                         // bottom bar
+
+function fpos(v, vmin, vmax) ( fy1 - (v - vmin) / (vmax - vmin) * (fy1 - fy0); );
+
+// ----- mouse -----
+click ? (
+  hit = 0;
+  inrect(fx_s - 8, fy0 - 30, 56, fy1 - fy0 + 60) ? hit = 1;
+  inrect(fx_p - 8, fy0 - 30, 56, fy1 - fy0 + 60) ? hit = 2;
+  inrect(fx_r - 8, fy0 - 30, 56, fy1 - fy0 + 60) ? hit = 3;
+  inrect(20, by + 6, 120, 24) ? hit = 4;
+  inrect(150, by + 6, 120, 24) ? hit = 5;
+  hit ? (
+    hit == last_hit && frame - last_t < 11 ? (
+      hit == 1 ? slider1 = 5.5; hit == 2 ? slider2 = 100; hit == 3 ? slider3 = 5;
+      hit == 4 ? slider4 = 1500; hit == 5 ? slider5 = 2.5;
+      slider_automate(slider1); slider_automate(slider2); slider_automate(slider3); slider_automate(slider4); slider_automate(slider5);
+      update(); hit = 0;
+    );
+    last_hit = hit; last_t = frame;
+    drag = hit; dy_0 = myy;
+    drag == 1 ? dv0 = slider1; drag == 2 ? dv0 = slider2; drag == 3 ? dv0 = slider3; drag == 4 ? dv0 = slider4; drag == 5 ? dv0 = slider5;
+  );
+);
+mdown && drag ? (
+  dd = (dy_0 - myy) * fine;
+  drag == 1 ? ( slider1 = floor(clamp(dv0 + dd * 10 / (fy1 - fy0), 0, 10) * 10 + 0.5) / 10; slider_automate(slider1); );
+  drag == 2 ? ( slider2 = floor(clamp(dv0 + dd * 100 / (fy1 - fy0), 0, 100) + 0.5); slider_automate(slider2); );
+  drag == 3 ? ( slider3 = floor(clamp(dv0 + dd * 10 / (fy1 - fy0), 0, 10) * 10 + 0.5) / 10; slider_automate(slider3); );
+  drag == 4 ? ( slider4 = floor(clamp(dv0 + dd * 10, 800, 3000) / 10 + 0.5) * 10; slider_automate(slider4); );
+  drag == 5 ? ( slider5 = floor(clamp(dv0 + dd * 0.05, 0, 6) * 10 + 0.5) / 10; slider_automate(slider5); );
+  update();
+);
+!mdown ? drag = 0;
+
+// ----- background -----
+setc(0.14, 0.15, 0.17, 1); R(0, 0, W, H);
+setc(0.10, 0.11, 0.12, 1); R(0, 0, W, 34);
+setc(0.86, 0.66, 0.30, 1); R(0, 34, W, 1);
+setc(0.10, 0.11, 0.12, 1); R(0, by, W, H - by); setc(0.36, 0.38, 0.40, 1); R(0, by, W, 1);
+gfx_setfont(3); setc(0.86, 0.66, 0.30, 1); mv(16, 8); gfx_drawstr("MOUTH DE-CLICK");
+setc(0.88, 0.85, 0.78, 1); gfx_drawstr("  Δ");
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(232, 13); gfx_drawstr("mouth clicks + crackle  ·  latency compensated");
+
+// ----- faders -----
+function fader(x, label, v, vmin, vmax, txt, active) local(ty, tw) (
+  gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); text_c(x - 10, 46, 60, label);
+  setc(0.11, 0.12, 0.13, 1); R(x - 2, 62, 44, 20);
+  setc(0.36, 0.38, 0.40, 1); RO(x - 2, 62, 44, 20);
+  gfx_setfont(1); setc(0.86, 0.66, 0.30, 1); text_c(x - 2, 65, 44, txt);
+  setc(0.09, 0.10, 0.11, 1); R(x + 16, fy0, 8, fy1 - fy0);
+  setc(0.36, 0.38, 0.40, 1); RO(x + 16, fy0, 8, fy1 - fy0);
+  ty = fpos(v, vmin, vmax);
+  // metallic fader cap
+  setc(0.20, 0.22, 0.24, 1); R(x, ty - 22, 40, 44);
+  setc(0.27, 0.29, 0.31, 1); R(x + 2, ty - 20, 36, 12); R(x + 2, ty + 8, 36, 12);
+  setc(0.86, 0.66, 0.30, 1); R(x + 2, ty - 1, 36, 3);
+  setc(0.12, 0.13, 0.14, 1); L(x + 2, ty - 7, x + 38, ty - 7); L(x + 2, ty + 7, x + 38, ty + 7);
+  active ? ( setc(0.86, 0.66, 0.30, 1); RO(x - 1, ty - 23, 42, 46); RO(x - 2, ty - 24, 44, 48); ) : ( setc(0.36, 0.38, 0.40, 1); RO(x, ty - 22, 40, 44); );
+);
+sprintf(#t1, "%.1f", slider1); fader(fx_s, "SENS.", slider1, 0, 10, #t1, drag == 1);
+sprintf(#t2, "%d %%", slider2); fader(fx_p, "PROTECT", slider2, 0, 100, #t2, drag == 2);
+slider3 > 0 ? sprintf(#t3, "%.1f", slider3) : #t3 = "off";
+fader(fx_r, "CRACKLE", slider3, 0, 10, #t3, drag == 3);
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1);
+text_c(fx_s - 10, fy1 + 30, 60, "more clicks"); text_c(fx_p - 10, fy1 + 30, 60, "keeps p/t/k"); text_c(fx_r - 10, fy1 + 30, 60, "micro-clicks");
+
+// ----- "removed" meter -----
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); text_c(ax - 12, 46, 54, "REMOVED");
+setc(0.09, 0.10, 0.11, 1); R(ax, 62, 30, fy1 - 62);
+setc(0.36, 0.38, 0.40, 1); RO(ax, 62, 30, fy1 - 62);
+dbd = 20 * log10(pkd + tiny);
+lvl = clamp((dbd + 80) / 70, 0, 1);
+setc(0.86, 0.66, 0.30, 1); R(ax + 6, fy1 - (fy1 - 62) * lvl, 18, (fy1 - 62) * lvl);
+setc(0.11, 0.12, 0.13, 1); R(ax - 8, fy1 + 6, 46, 20); setc(0.36, 0.38, 0.40, 1); RO(ax - 8, fy1 + 6, 46, 20);
+gfx_setfont(1); setc(0.86, 0.66, 0.30, 1);
+dbd < -79 ? #td = "-inf" : sprintf(#td, "%.1f", dbd); text_c(ax - 8, fy1 + 9, 46, #td);
+
+// ----- scrolling display (10 s) -----
+setc(0.09, 0.10, 0.11, 1); R(dx0, dy0, dx1 - dx0, dy1 - dy0);
+dw = dx1 - dx0 - 34; dh = dy1 - dy0 - 22; mid = dy0 + dh / 2;
+px = 0;
+loop(dw * sc,
+  c0 = floor(px / (dw * sc) * NCOL); c1 = max(c0 + 1, floor((px + 1) / (dw * sc) * NCOL));
+  mn = 0; mxv = 0; f1 = 0; f2 = 0; colc = c0;
+  loop(c1 - c0, ci = ((colpos + colc) % NCOL) * 4;
+    mn = min(mn, HIST[ci]); mxv = max(mxv, HIST[ci + 1]); f1 = max(f1, HIST[ci + 2]); f2 = max(f2, HIST[ci + 3]); colc += 1;);
+  xx = dx0 + px / sc;
+  f1 ? ( setc(0.86, 0.66, 0.30, 0.85); L(xx, dy0, xx, dy0 + dh); ) : f2 ? ( setc(0.86, 0.66, 0.30, 0.22); L(xx, dy0, xx, dy0 + dh); );
+  setc(0.62, 0.70, 0.80, 1); L(xx, mid - mxv * dh / 2, xx, mid - mn * dh / 2 + 0.01);
+  px += 1;
+);
+gfx_setfont(2);
+setc(0.52, 0.55, 0.58, 1);
+yv = 1; loop(5, yy = mid - yv * dh / 2; sprintf(#lab, "%.1f", yv); msr(#lab);
+  mv(dx1 - 4 - mw, clamp(yy - mh / 2, dy0, dy0 + dh - mh)); gfx_drawstr(#lab); setc(1, 1, 1, 0.12); L(dx0, yy, dx1 - 34, yy); setc(0.52, 0.55, 0.58, 1); yv -= 0.5;);
+setc(0.10, 0.11, 0.12, 1); R(dx0, dy0 + dh, dx1 - dx0, 22);
+setc(0.52, 0.55, 0.58, 1);
+mv(dx0 + 4, dy0 + dh + 5); gfx_drawstr("10 s");
+mv(dx0 + dw / 2 - 8, dy0 + dh + 5); gfx_drawstr("5 s");
+mv(dx0 + dw - 18, dy0 + dh + 5); gfx_drawstr("0");
+setc(0.09, 0.10, 0.11, 0.85); R(dx0 + 8, dy0 + dh - 46, 78, 46);
+setc(0.62, 0.70, 0.80, 1); mv(dx0 + 14, dy0 + dh - 40); gfx_drawstr("— audio");
+setc(0.86, 0.66, 0.30, 1); mv(dx0 + 14, dy0 + dh - 27); gfx_drawstr("— clicks");
+setc(0.86, 0.66, 0.30, 0.5); mv(dx0 + 14, dy0 + dh - 14); gfx_drawstr("— crackle");
+setc(0.36, 0.38, 0.40, 1); RO(dx0, dy0, dx1 - dx0, dy1 - dy0);
+
+// ----- output -----
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); text_c(rx0, 46, 104, "OUTPUT");
+function vmeter(x, pk) local(db, lv) (
+  setc(0.09, 0.10, 0.11, 1); R(x, 62, 22, 170); setc(0.36, 0.38, 0.40, 1); RO(x, 62, 22, 170);
+  db = 20 * log10(pk + tiny); lv = clamp((db + 60) / 60, 0, 1);
+  db > -1 ? setc(0.85, 0.30, 0.22, 1) : setc(0.45, 0.62, 0.80, 1);
+  R(x + 4, 62 + 170 * (1 - lv), 14, 170 * lv);
+  setc(0.11, 0.12, 0.13, 1); R(x - 8, 238, 38, 20); setc(0.36, 0.38, 0.40, 1); RO(x - 8, 238, 38, 20);
+  gfx_setfont(1); setc(0.86, 0.66, 0.30, 1); db < -99 ? #tm = "-inf" : sprintf(#tm, "%.1f", db); text_c(x - 8, 241, 38, #tm);
+);
+vmeter(rx0 + 18, pk0); vmeter(rx0 + 66, pk1);
+gfx_setfont(1);
+button(rx0, 270, 104, 24, "Audio", listen == 0, 0) ? ( slider6 = 0; slider_automate(slider6); update(); );
+button(rx0, 296, 104, 24, "Difference", listen == 1, 1) ? ( slider6 = (listen == 1 ? 0 : 1); slider_automate(slider6); update(); );
+
+// ----- bottom bar -----
+sprintf(#v4, "Freq. %d Hz", slider4); valuebox(20, by + 6, 120, 24, "", #v4);
+sprintf(#v5, "Widen %.1f ms", slider5); valuebox(150, by + 6, 120, 24, "", #v5);
+gfx_setfont(1); setc(0.88, 0.85, 0.78, 1);
+sprintf(#cn, "%d clicks repaired  ·  %d micro-clicks", cnt1, cnt2); msr(#cn);
+mv(W - 20 - mw, by + 11); gfx_drawstr(#cn);
+listen ? ( setc(0.85, 0.30, 0.22, 1); R(0, H - 4, W, 4); );
+
+last_down = mdown;

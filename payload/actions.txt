@@ -1,0 +1,20 @@
+auto_sync_pipeline_V2.lua
+autosync_settings.lua
+autosync_srt_V2.lua
+autosync_srt_V4.lua
+MoveSync3-70.lua
+Import Audio Reaper.lua
+OffsetDub.lua
+Separation_voix_fond (A qualite).lua
+autosync_mix_V4.lua
+autosync_subtitles_update.lua
+Subtitles - Quick settings.lua
+Subtitles - Style settings.lua
+AutoSync - Shortcuts.lua
+autosync_r8.lua
+autosync_chain.lua
+autosync_toggle_split.lua
+Subtitles - Edit.lua
+AutoSync - Export.lua
+autosync_supers.lua
+AutoSync - Compare video mix.lua

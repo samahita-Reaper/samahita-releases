@@ -1,0 +1,601 @@
+desc:Voice Reverb Delta
+//tags: reverb voice dubbing early-reflections
+//author: Samahita
+// Early reflections (non-repeating, 1.3-112 ms) + 8-line FDN tail.
+// Mono-summed reverb input, stereo out. Zero latency.
+// Defaults = listening variant "B (air)". Air 0 % = variant "A (drier)".
+
+in_pin:Left
+in_pin:Right
+out_pin:Left
+out_pin:Right
+
+slider1:s_mix=20.6<0,100,0.1>-Mix (%)
+slider2:s_dist=0<-12,6,0.1>-Distance (dB)
+slider3:s_air=60<0,100,1>-Air (%)
+slider4:s_width=100<0,150,1>-Width (%)
+slider5:s_lowcut=90<20,300,1>-Reverb low cut (Hz)
+slider6:s_pre=40<30,100,1>-Tail pre-delay (ms)
+slider7:s_wetonly=0<0,1,1{Off,On}>-Reverb only
+
+@init
+gfx_ext_retina = 1;
+ext_tail_size = floor(srate * 1.5);
+pdc_delay = 0;
+
+NTAP = 110;
+// ---- memory map ----
+m_tlms = 0;     m_tlg = 110;   m_trms = 220;  m_trg = 330;
+m_tld = 440;    m_trd = 550;
+m_fdd = 660;    m_fbin = 670;  m_fol = 680;   m_for = 690;   // FDN delays (ms) and vectors
+m_gl = 700;     m_gm = 710;    m_gh = 720;    m_dl = 730;    m_ptr = 740;
+m_lp = 750;     m_hpz = 760;   m_hpx = 770;   m_o = 780;     m_o2 = 790;
+m_ktrt = 800;   m_ktk = 810;   // tail normalisation table (rt -> k)
+m_ib = 1024;    ibn = 32768;   // mono input ring (ER), stored twice (no wrap test)
+m_pb = 66560;   pbn = 32768;   // pre-delay ring (tail)
+m_fl = 99328;   fln = 16384;   // 8 FDN lines
+m_tap = 231424;               // interleaved taps: offL, gL, offR, gR
+
+function put_tap(base, i, tms, g) ( base[i] = tms; base[i + 110] = g; );
+
+put_tap(m_tlms, 0, 4.401692, -0.247628207);
+put_tap(m_tlms, 1, 11.030459, 0.049429272);
+put_tap(m_tlms, 2, 13.263689, 0.067989360);
+put_tap(m_tlms, 3, 14.115768, 0.050455532);
+put_tap(m_tlms, 4, 14.895671, -0.066256091);
+put_tap(m_tlms, 5, 15.231431, -0.046303454);
+put_tap(m_tlms, 6, 17.624937, -0.053019363);
+put_tap(m_tlms, 7, 18.041080, -0.025159839);
+put_tap(m_tlms, 8, 19.767049, 0.058081478);
+put_tap(m_tlms, 9, 24.665917, 0.060270141);
+put_tap(m_tlms, 10, 25.711293, -0.061264100);
+put_tap(m_tlms, 11, 27.282123, -0.042016151);
+put_tap(m_tlms, 12, 28.389146, -0.023811174);
+put_tap(m_tlms, 13, 28.852990, 0.051793773);
+put_tap(m_tlms, 14, 29.216033, -0.033015737);
+put_tap(m_tlms, 15, 30.630664, 0.056588221);
+put_tap(m_tlms, 16, 31.324559, 0.043649389);
+put_tap(m_tlms, 17, 34.376713, -0.012293366);
+put_tap(m_tlms, 18, 34.692813, 0.052248791);
+put_tap(m_tlms, 19, 35.784503, -0.033839039);
+put_tap(m_tlms, 20, 36.272588, -0.039967634);
+put_tap(m_tlms, 21, 37.271254, -0.053011843);
+put_tap(m_tlms, 22, 38.400848, 0.019981253);
+put_tap(m_tlms, 23, 38.833915, -0.036275714);
+put_tap(m_tlms, 24, 39.442017, 0.006694828);
+put_tap(m_tlms, 25, 39.979719, 0.034755429);
+put_tap(m_tlms, 26, 42.119429, -0.037908672);
+put_tap(m_tlms, 27, 42.623982, -0.039817150);
+put_tap(m_tlms, 28, 43.116392, -0.037358293);
+put_tap(m_tlms, 29, 44.755519, 0.033564787);
+put_tap(m_tlms, 30, 46.512975, 0.042796235);
+put_tap(m_tlms, 31, 47.885807, -0.037567843);
+put_tap(m_tlms, 32, 48.324853, 0.050289330);
+put_tap(m_tlms, 33, 52.092598, 0.026919700);
+put_tap(m_tlms, 34, 53.035871, 0.015737848);
+put_tap(m_tlms, 35, 54.624630, 0.032994298);
+put_tap(m_tlms, 36, 54.972016, -0.030369938);
+put_tap(m_tlms, 37, 55.511004, 0.024165982);
+put_tap(m_tlms, 38, 55.928224, -0.023638168);
+put_tap(m_tlms, 39, 56.970259, 0.024951644);
+put_tap(m_tlms, 40, 57.311548, -0.022011237);
+put_tap(m_tlms, 41, 57.762514, -0.026900976);
+put_tap(m_tlms, 42, 58.079743, -0.020634430);
+put_tap(m_tlms, 43, 59.407180, 0.025221687);
+put_tap(m_tlms, 44, 59.784267, 0.004684086);
+put_tap(m_tlms, 45, 60.648929, 0.013201255);
+put_tap(m_tlms, 46, 61.924959, 0.024706279);
+put_tap(m_tlms, 47, 63.510945, 0.022026396);
+put_tap(m_tlms, 48, 65.139326, 0.016556359);
+put_tap(m_tlms, 49, 65.918733, -0.021849580);
+put_tap(m_tlms, 50, 66.840566, 0.012146315);
+put_tap(m_tlms, 51, 67.329956, -0.021272708);
+put_tap(m_tlms, 52, 68.124392, -0.019603880);
+put_tap(m_tlms, 53, 68.516696, -0.015783176);
+put_tap(m_tlms, 54, 72.368605, -0.010178642);
+put_tap(m_tlms, 55, 72.698647, -0.012644563);
+put_tap(m_tlms, 56, 73.343883, -0.017013044);
+put_tap(m_tlms, 57, 73.690447, -0.020121817);
+put_tap(m_tlms, 58, 74.066959, 0.003589399);
+put_tap(m_tlms, 59, 74.523699, -0.005970127);
+put_tap(m_tlms, 60, 75.003260, 0.021586498);
+put_tap(m_tlms, 61, 75.504234, -0.014792430);
+put_tap(m_tlms, 62, 76.927073, -0.011573924);
+put_tap(m_tlms, 63, 77.297543, -0.010901338);
+put_tap(m_tlms, 64, 78.261026, -0.016083052);
+put_tap(m_tlms, 65, 79.539400, -0.007339289);
+put_tap(m_tlms, 66, 80.588376, 0.009674688);
+put_tap(m_tlms, 67, 82.003849, -0.006838572);
+put_tap(m_tlms, 68, 82.899276, 0.007981228);
+put_tap(m_tlms, 69, 83.239703, -0.005290059);
+put_tap(m_tlms, 70, 83.822946, 0.004444784);
+put_tap(m_tlms, 71, 84.191932, 0.009719164);
+put_tap(m_tlms, 72, 84.643065, -0.010629380);
+put_tap(m_tlms, 73, 85.933658, -0.006937500);
+put_tap(m_tlms, 74, 86.504659, 0.004265535);
+put_tap(m_tlms, 75, 88.790386, -0.007434832);
+put_tap(m_tlms, 76, 89.742612, -0.003767337);
+put_tap(m_tlms, 77, 90.062572, -0.004923972);
+put_tap(m_tlms, 78, 91.200122, -0.001535492);
+put_tap(m_tlms, 79, 91.627409, -0.005152154);
+put_tap(m_tlms, 80, 92.036156, 0.002533442);
+put_tap(m_tlms, 81, 93.719372, -0.005354391);
+put_tap(m_tlms, 82, 94.422531, 0.004413439);
+put_tap(m_tlms, 83, 94.800399, 0.004048601);
+put_tap(m_tlms, 84, 95.160936, 0.005289925);
+put_tap(m_tlms, 85, 96.087190, -0.001812430);
+put_tap(m_tlms, 86, 96.537952, 0.004208743);
+put_tap(m_tlms, 87, 97.229290, -0.003160302);
+put_tap(m_tlms, 88, 98.247614, 0.003084569);
+put_tap(m_tlms, 89, 98.686572, -0.002247804);
+put_tap(m_tlms, 90, 99.221077, 0.002465969);
+put_tap(m_tlms, 91, 99.551571, 0.003469985);
+put_tap(m_tlms, 92, 100.024170, 0.001617317);
+put_tap(m_tlms, 93, 101.176950, 0.001423474);
+put_tap(m_tlms, 94, 101.592748, 0.003787105);
+put_tap(m_tlms, 95, 102.169955, 0.001038147);
+put_tap(m_tlms, 96, 102.522578, -0.000307633);
+put_tap(m_tlms, 97, 103.060213, 0.001463516);
+put_tap(m_tlms, 98, 103.840569, 0.001623091);
+put_tap(m_tlms, 99, 104.597301, 0.000989313);
+put_tap(m_tlms, 100, 105.668042, -0.001751063);
+put_tap(m_tlms, 101, 106.066955, -0.002294305);
+put_tap(m_tlms, 102, 106.625750, 0.002041300);
+put_tap(m_tlms, 103, 107.636793, -0.001180204);
+put_tap(m_tlms, 104, 107.992615, -0.001254296);
+put_tap(m_tlms, 105, 109.287232, 0.000587606);
+put_tap(m_tlms, 106, 109.604371, -0.001103673);
+put_tap(m_tlms, 107, 110.039966, -0.002831522);
+put_tap(m_tlms, 108, 110.354579, 0.002121804);
+put_tap(m_tlms, 109, 111.107563, 0.002877180);
+put_tap(m_trms, 0, 2.672234, 0.088845978);
+put_tap(m_trms, 1, 3.390767, 0.123761463);
+put_tap(m_trms, 2, 5.017288, -0.089359138);
+put_tap(m_trms, 3, 5.580813, -0.077388234);
+put_tap(m_trms, 4, 9.112292, 0.068026852);
+put_tap(m_trms, 5, 9.974815, 0.091027440);
+put_tap(m_trms, 6, 11.961491, 0.086712815);
+put_tap(m_trms, 7, 14.530827, 0.089590269);
+put_tap(m_trms, 8, 18.222069, 0.084119345);
+put_tap(m_trms, 9, 19.033705, -0.121723124);
+put_tap(m_trms, 10, 21.689397, 0.002109624);
+put_tap(m_trms, 11, 23.308881, -0.036816006);
+put_tap(m_trms, 12, 24.104674, 0.028808439);
+put_tap(m_trms, 13, 24.780890, -0.055765059);
+put_tap(m_trms, 14, 25.118052, -0.018666804);
+put_tap(m_trms, 15, 25.674262, 0.038900385);
+put_tap(m_trms, 16, 26.736725, -0.041459275);
+put_tap(m_trms, 17, 27.486913, -0.033651023);
+put_tap(m_trms, 18, 27.842313, 0.028707521);
+put_tap(m_trms, 19, 28.473173, 0.065580785);
+put_tap(m_trms, 20, 29.791214, 0.044306995);
+put_tap(m_trms, 21, 30.306186, -0.061732757);
+put_tap(m_trms, 22, 30.624123, -0.028618069);
+put_tap(m_trms, 23, 31.120509, 0.036495919);
+put_tap(m_trms, 24, 33.519319, 0.023286827);
+put_tap(m_trms, 25, 34.083694, 0.020206257);
+put_tap(m_trms, 26, 34.956404, -0.022147321);
+put_tap(m_trms, 27, 36.250744, -0.037861721);
+put_tap(m_trms, 28, 36.976258, 0.036419913);
+put_tap(m_trms, 29, 37.380348, -0.028524311);
+put_tap(m_trms, 30, 39.865204, 0.029927460);
+put_tap(m_trms, 31, 43.480142, -0.021277585);
+put_tap(m_trms, 32, 43.816327, 0.040080829);
+put_tap(m_trms, 33, 44.481009, -0.026698187);
+put_tap(m_trms, 34, 44.915055, -0.017039497);
+put_tap(m_trms, 35, 46.823387, 0.038035058);
+put_tap(m_trms, 36, 47.522600, -0.031203270);
+put_tap(m_trms, 37, 48.624339, -0.039820953);
+put_tap(m_trms, 38, 50.118616, -0.035612016);
+put_tap(m_trms, 39, 50.901530, 0.028310424);
+put_tap(m_trms, 40, 52.419348, 0.021368219);
+put_tap(m_trms, 41, 52.956719, 0.024145505);
+put_tap(m_trms, 42, 53.299004, -0.019771737);
+put_tap(m_trms, 43, 53.823999, 0.030337163);
+put_tap(m_trms, 44, 54.174007, 0.017852898);
+put_tap(m_trms, 45, 54.974222, -0.037663846);
+put_tap(m_trms, 46, 56.914164, -0.021795184);
+put_tap(m_trms, 47, 58.093714, 0.013024868);
+put_tap(m_trms, 48, 58.480519, 0.023472680);
+put_tap(m_trms, 49, 59.918107, 0.023731073);
+put_tap(m_trms, 50, 61.588783, 0.034991688);
+put_tap(m_trms, 51, 62.312165, -0.027781876);
+put_tap(m_trms, 52, 63.702892, 0.027579052);
+put_tap(m_trms, 53, 65.013062, 0.020746769);
+put_tap(m_trms, 54, 65.765663, -0.026236763);
+put_tap(m_trms, 55, 67.902896, 0.011027365);
+put_tap(m_trms, 56, 68.842769, 0.030627811);
+put_tap(m_trms, 57, 69.261622, -0.035914161);
+put_tap(m_trms, 58, 69.862948, 0.038930187);
+put_tap(m_trms, 59, 70.709578, -0.017621338);
+put_tap(m_trms, 60, 71.391224, 0.024043176);
+put_tap(m_trms, 61, 72.244021, -0.012767238);
+put_tap(m_trms, 62, 72.596448, 0.021617081);
+put_tap(m_trms, 63, 73.154496, 0.008392565);
+put_tap(m_trms, 64, 74.539903, 0.016322122);
+put_tap(m_trms, 65, 74.898078, -0.011836126);
+put_tap(m_trms, 66, 75.374106, 0.016904921);
+put_tap(m_trms, 67, 76.514354, 0.011656633);
+put_tap(m_trms, 68, 76.825834, -0.009722850);
+put_tap(m_trms, 69, 77.168576, 0.009048935);
+put_tap(m_trms, 70, 77.574907, -0.007168297);
+put_tap(m_trms, 71, 78.158729, 0.010836306);
+put_tap(m_trms, 72, 79.438542, -0.009353503);
+put_tap(m_trms, 73, 79.842430, -0.012594783);
+put_tap(m_trms, 74, 81.157560, -0.009775207);
+put_tap(m_trms, 75, 82.724022, -0.011115254);
+put_tap(m_trms, 76, 84.139564, 0.004689583);
+put_tap(m_trms, 77, 84.664696, 0.005843362);
+put_tap(m_trms, 78, 84.974914, -0.007803275);
+put_tap(m_trms, 79, 85.336795, 0.003290987);
+put_tap(m_trms, 80, 85.864977, -0.009630702);
+put_tap(m_trms, 81, 86.208087, -0.005717526);
+put_tap(m_trms, 82, 86.839500, -0.007683565);
+put_tap(m_trms, 83, 89.169044, -0.005351890);
+put_tap(m_trms, 84, 91.502656, -0.003033447);
+put_tap(m_trms, 85, 91.969455, -0.002376465);
+put_tap(m_trms, 86, 92.660300, 0.005955741);
+put_tap(m_trms, 87, 93.584337, -0.004989617);
+put_tap(m_trms, 88, 94.712057, -0.006500913);
+put_tap(m_trms, 89, 96.310159, -0.003233066);
+put_tap(m_trms, 90, 97.396526, -0.003095360);
+put_tap(m_trms, 91, 97.765200, 0.002351455);
+put_tap(m_trms, 92, 99.065597, 0.003372653);
+put_tap(m_trms, 93, 99.759503, -0.004331325);
+put_tap(m_trms, 94, 101.124453, 0.001894406);
+put_tap(m_trms, 95, 101.447058, -0.002377752);
+put_tap(m_trms, 96, 102.201015, 0.001995219);
+put_tap(m_trms, 97, 102.600748, -0.002286671);
+put_tap(m_trms, 98, 103.450636, 0.001365661);
+put_tap(m_trms, 99, 104.970342, 0.001258494);
+put_tap(m_trms, 100, 105.346274, -0.002239780);
+put_tap(m_trms, 101, 106.315646, -0.001833598);
+put_tap(m_trms, 102, 106.803805, -0.000498365);
+put_tap(m_trms, 103, 107.945639, -0.001679649);
+put_tap(m_trms, 104, 108.287404, -0.001357271);
+put_tap(m_trms, 105, 108.860511, 0.001035979);
+put_tap(m_trms, 106, 109.749708, 0.001377737);
+put_tap(m_trms, 107, 110.153063, -0.002539063);
+put_tap(m_trms, 108, 110.531639, -0.001710977);
+put_tap(m_trms, 109, 111.269771, -0.002214056);
+
+// FDN constants (from prototype)
+m_fdd[0] = 29.7; m_fbin[0] = 0.353553390593; m_fol[0] = -0.353553390593; m_for[0] = -0.353553390593;
+m_fdd[1] = 33.1; m_fbin[1] = 0.353553390593; m_fol[1] = -0.353553390593; m_for[1] = 0.353553390593;
+m_fdd[2] = 37.3; m_fbin[2] = 0.353553390593; m_fol[2] = -0.353553390593; m_for[2] = -0.353553390593;
+m_fdd[3] = 41.9; m_fbin[3] = 0.353553390593; m_fol[3] = 0.353553390593; m_for[3] = -0.353553390593;
+m_fdd[4] = 44.3; m_fbin[4] = 0.353553390593; m_fol[4] = 0.353553390593; m_for[4] = -0.353553390593;
+m_fdd[5] = 48.7; m_fbin[5] = 0.353553390593; m_fol[5] = -0.353553390593; m_for[5] = -0.353553390593;
+m_fdd[6] = 53.9; m_fbin[6] = 0.353553390593; m_fol[6] = -0.353553390593; m_for[6] = 0.353553390593;
+m_fdd[7] = 59.3; m_fbin[7] = -0.353553390593; m_fol[7] = 0.353553390593; m_for[7] = 0.353553390593;
+m_ktrt[0] = 0.25; m_ktk[0] = 1.388175353;
+m_ktrt[1] = 0.31; m_ktk[1] = 1.339323978;
+m_ktrt[2] = 0.38; m_ktk[2] = 1.284641473;
+m_ktrt[3] = 0.45; m_ktk[3] = 1.234045122;
+m_ktrt[4] = 0.52; m_ktk[4] = 1.187887611;
+m_ktrt[5] = 0.6; m_ktk[5] = 1.140297179;
+
+kmatch = 10^(2.2/20);
+gref0 = 0; i = 0; nref = 0;
+loop(NTAP,
+  m_tlms[i] < 10 ? ( gref0 += m_tlg[i]*m_tlg[i]; nref += 1; );
+  i += 1;
+);
+gref0 = sqrt(gref0 / max(nref,1));
+
+function ktail(rt) local(j, a, r0, r1)
+(
+  rt <= m_ktrt[0] ? m_ktk[0] : rt >= m_ktrt[5] ? m_ktk[5] : (
+    j = 0;
+    while (rt > m_ktrt[j+1] ? (j += 1; 1) : 0);
+    r0 = m_ktrt[j]; r1 = m_ktrt[j+1];
+    a = (rt - r0) / (r1 - r0);
+    m_ktk[j] + a * (m_ktk[j+1] - m_ktk[j]);
+  );
+);
+
+function hs_set(f0, gdb) local(aa, w0, al, cw, sa, a0)
+(
+  aa = 10^(gdb/40); w0 = 2*$pi*f0/srate; al = sin(w0)/(2*0.707); cw = cos(w0); sa = 2*sqrt(aa)*al;
+  a0 = (aa+1) - (aa-1)*cw + sa;
+  this.b0 = aa*((aa+1) + (aa-1)*cw + sa) / a0;
+  this.b1 = -2*aa*((aa-1) + (aa+1)*cw) / a0;
+  this.b2 = aa*((aa+1) + (aa-1)*cw - sa) / a0;
+  this.a1 = 2*((aa-1) - (aa+1)*cw) / a0;
+  this.a2 = ((aa+1) - (aa-1)*cw - sa) / a0;
+);
+// DF2T biquad, coefficients shared via "c", state in instance
+function bq(x, c*) local(y)
+(
+  y = c.b0*x + this.z1;
+  this.z1 = c.b1*x - c.a1*y + this.z2;
+  this.z2 = c.b2*x - c.a2*y;
+  y;
+);
+
+function update() local(u, rt, k, tdb, fcut, d)
+(
+  u = s_air / 60;
+  air_rt = 0.31 + 0.14*u;
+  air_tail = -30.8 + 12.8*u;
+  air_tone = -5 + 2*u;
+  er_gain = 10^((-8.4 + s_dist)/20) * kmatch;
+  tail_gain = ktail(air_rt) * 10^(air_tail/20) * kmatch;
+  shE.hs_set(3000, air_tone);
+  shT.hs_set(2500, -14);
+  hp_a = exp(-2*$pi*s_lowcut/srate);
+  lp_a = exp(-2*$pi*9000/srate);
+  // FDN per-line gains
+  k = 0;
+  loop(8,
+    d = m_dl[k];
+    m_gl[k] = 10^(-3*d/(air_rt*1.15*srate));
+    m_gm[k] = 10^(-3*d/(air_rt*srate));
+    m_gh[k] = 10^(-3*d/(air_rt*0.85*srate));
+    k += 1;
+  );
+  pre_n = max(0, floor((s_pre - m_fdd[0]) * srate / 1000));
+  wd = s_width / 100;
+  gdry = sqrt(1 - s_mix/100);
+  gwet = sqrt(s_mix/100);
+);
+
+function reset_all() local(k)
+(
+  memset(m_ib, 0, 2*ibn); memset(m_pb, 0, pbn); memset(m_fl, 0, 8*fln);
+  memset(m_lp, 0, 8); memset(m_hpz, 0, 8); memset(m_hpx, 0, 8); memset(m_ptr, 0, 8);
+  iw = 0; pw = 0;
+  eL.z1 = eL.z2 = eR.z1 = eR.z2 = 0; tL.z1 = tL.z2 = tR.z1 = tR.z2 = 0;
+  ehL_x = ehL_y = ehR_x = ehR_y = 0; thL_x = thL_y = thR_x = thR_y = 0;
+  tlL_y = tlR_y = 0;
+);
+
+// sample-rate dependent tables
+i = 0;
+loop(NTAP,
+  m_tld[i] = floor(m_tlms[i] * srate / 1000 + 0.5);
+  m_trd[i] = floor(m_trms[i] * srate / 1000 + 0.5);
+  m_tap[4*i]   = m_ib + ibn - m_tld[i];  m_tap[4*i+1] = m_tlg[i];
+  m_tap[4*i+2] = m_ib + ibn - m_trd[i];  m_tap[4*i+3] = m_trg[i];
+  i += 1;
+);
+k = 0;
+loop(8, m_dl[k] = floor(m_fdd[k] * srate / 1000); k += 1;);
+fdn_al = exp(-2*$pi*400/srate);
+fdn_ah = exp(-2*$pi*5000/srate);
+
+reset_all();
+update();
+meter_in = meter_wet = meter_out = 0;
+need_upd = 0;
+drag_idx = -1;
+
+@slider
+update();
+
+@block
+need_upd ? ( need_upd = 0; update(); );
+mdecay = exp(-samplesblock / srate / 0.25);
+meter_in *= mdecay; meter_wet *= mdecay; meter_out *= mdecay;
+
+@sample
+inl = spl0; inr = spl1;
+mono = 0.5 * (inl + inr);
+
+// ---- early reflections ----
+m_ib[iw] = mono; m_ib[iw + ibn] = mono;
+erl = 0; err = 0; q = m_tap;
+loop(NTAP,
+  erl += q[1] * q[0][iw];
+  err += q[3] * q[2][iw];
+  q += 4;
+);
+iw += 1; iw >= ibn ? iw = 0;
+erl = eL.bq(erl, shE);
+err = eR.bq(err, shE);
+y = (1 + hp_a)*0.5*(erl - ehL_x) + hp_a*ehL_y; ehL_x = erl; ehL_y = y; erl = y;
+y = (1 + hp_a)*0.5*(err - ehR_x) + hp_a*ehR_y; ehR_x = err; ehR_y = y; err = y;
+
+// ---- tail (pre-delay + 8-line FDN, Householder) ----
+m_pb[pw] = mono;
+p = pw - pre_n; p < 0 ? p += pbn;
+xin = m_pb[p];
+pw += 1; pw >= pbn ? pw = 0;
+
+yl = 0; yr = 0; s = 0; k = 0;
+loop(8,
+  o = m_fl[k*fln + m_ptr[k]];
+  yl += m_fol[k] * o;
+  yr += m_for[k] * o;
+  m_lp[k] = (1 - fdn_al)*o + fdn_al*m_lp[k];
+  hp = fdn_ah*(m_hpz[k] + o - m_hpx[k]); m_hpx[k] = o; m_hpz[k] = hp;
+  o2 = m_gm[k]*o + (m_gl[k] - m_gm[k])*m_lp[k] + (m_gh[k] - m_gm[k])*hp;
+  m_o2[k] = o2; s += o2;
+  k += 1;
+);
+s *= 2/8;
+k = 0;
+loop(8,
+  m_fl[k*fln + m_ptr[k]] = m_o2[k] - s + m_fbin[k]*xin;
+  m_ptr[k] += 1; m_ptr[k] >= m_dl[k] ? m_ptr[k] = 0;
+  k += 1;
+);
+yl = tL.bq(yl, shT);
+yr = tR.bq(yr, shT);
+tlL_y = (1 - lp_a)*yl + lp_a*tlL_y; yl = tlL_y;
+tlR_y = (1 - lp_a)*yr + lp_a*tlR_y; yr = tlR_y;
+y = (1 + hp_a)*0.5*(yl - thL_x) + hp_a*thL_y; thL_x = yl; thL_y = y; yl = y;
+y = (1 + hp_a)*0.5*(yr - thR_x) + hp_a*thR_y; thR_x = yr; thR_y = y; yr = y;
+
+// ---- wet sum, width, mix ----
+wl = er_gain*erl + tail_gain*yl;
+wr = er_gain*err + tail_gain*yr;
+wm = 0.5*(wl + wr); ws = 0.5*(wl - wr)*wd;
+wl = (wm + ws) * gwet; wr = (wm - ws) * gwet;
+
+s_wetonly ? (
+  spl0 = wl; spl1 = wr;
+) : (
+  spl0 = gdry*inl + wl;
+  spl1 = gdry*inr + wr;
+);
+
+a = max(abs(inl), abs(inr)); a > meter_in ? meter_in = a;
+a = max(abs(wl), abs(wr)); a > meter_wet ? meter_wet = a;
+a = max(abs(spl0), abs(spl1)); a > meter_out ? meter_out = a;
+
+@gfx 720 340
+sc = gfx_ext_retina > 1 ? gfx_ext_retina : 1;
+ww = gfx_w / sc; hh = gfx_h / sc;
+
+function col(r, g, b) ( gfx_r = r; gfx_g = g; gfx_b = b; gfx_a = 1; );
+function rf(x, y, w, h) ( gfx_rect(x*sc, y*sc, w*sc, h*sc); );
+function ro(x, y, w, h) ( gfx_rect(x*sc, y*sc, w*sc, h*sc, 0); );
+function ln(x1, y1, x2, y2) ( gfx_line(x1*sc, y1*sc, x2*sc, y2*sc, 1); );
+function fnt(i, sz, flags) ( gfx_setfont(i, "Arial", sz*sc, flags); );
+function txt(x, y, str) ( gfx_x = x*sc; gfx_y = y*sc; gfx_drawstr(str); );
+function txtc(x, y, w, h, str) local(tw, th)
+( gfx_measurestr(str, tw, th); gfx_x = x*sc + (w*sc - tw)/2; gfx_y = y*sc + (h*sc - th)/2; gfx_drawstr(str); );
+function txtr(x, y, w, h, str) local(tw, th)
+( gfx_measurestr(str, tw, th); gfx_x = x*sc + w*sc - tw - 6*sc; gfx_y = y*sc + (h*sc - th)/2; gfx_drawstr(str); );
+function hit(x, y, w, h) ( mx >= x && mx < x + w && my >= y && my < y + h; );
+
+mx = mouse_x / sc; my = mouse_y / sc;
+lmb = mouse_cap & 1; shift = mouse_cap & 8;
+click = lmb && !prev_lmb;
+release = !lmb && prev_lmb;
+now = time_precise();
+dbl = click && (now - last_click_t) < 0.30 && abs(mx - last_click_x) < 4 && abs(my - last_click_y) < 4;
+click ? ( last_click_t = dbl ? 0 : now; last_click_x = mx; last_click_y = my; drag_idx = -1; );
+!lmb ? drag_idx = -1;
+
+// background
+col(0.14, 0.15, 0.17); rf(0, 0, ww, hh);
+// header
+col(0.10, 0.11, 0.12); rf(0, 0, ww, 44);
+col(0.86, 0.66, 0.30); rf(0, 44, ww, 1);
+fnt(1, 19, 'b'); col(0.86, 0.66, 0.30); txt(16, 11, "VOICE REVERB Δ");
+fnt(2, 11, 0); col(0.52, 0.55, 0.58); txt(196, 18, "EARLY REFLECTIONS + SHORT TAIL");
+
+// presets A / B
+function preset_btn(x, y, w, h, label, active) (
+  active ? col(0.86, 0.66, 0.30) : col(0.20, 0.22, 0.24); rf(x, y, w, h);
+  col(0.36, 0.38, 0.40); ro(x, y, w, h);
+  fnt(3, 11, 'b'); active ? col(0.10, 0.11, 0.12) : col(0.88, 0.85, 0.78); txtc(x, y, w, h, label);
+);
+isA = s_air == 0 && s_mix == 20.6 && s_dist == 0;
+isB = s_air == 60 && s_mix == 20.6 && s_dist == 0;
+bx = ww - 214;
+preset_btn(bx, 10, 100, 24, "A · DRIER", isA);
+preset_btn(bx + 106, 10, 100, 24, "B · AIR", isB);
+click && hit(bx, 10, 100, 24) ? ( s_air = 0; s_mix = 20.6; s_dist = 0; slider_automate(s_air); slider_automate(s_mix); slider_automate(s_dist); need_upd = 1; );
+click && hit(bx + 106, 10, 100, 24) ? ( s_air = 60; s_mix = 20.6; s_dist = 0; slider_automate(s_air); slider_automate(s_mix); slider_automate(s_dist); need_upd = 1; );
+
+// ---- parameter rows ----
+px = 16; py = 60; rowh = 34; lw = 86; bw = 200; vw = 70;
+col(0.09, 0.10, 0.11); rf(px - 6, py - 8, lw + bw + vw + 30, rowh*6 + 8);
+col(0.36, 0.38, 0.40); ro(px - 6, py - 8, lw + bw + vw + 30, rowh*6 + 8);
+
+function prow(idx, label, v, vmin, vmax, vdef, unit, decs) local(y, bx0, f, dv)
+(
+  y = py + idx*rowh;
+  fnt(2, 11, 0); col(0.52, 0.55, 0.58); txt(px, y + 8, label);
+  bx0 = px + lw;
+  col(0.20, 0.22, 0.24); rf(bx0, y + 9, bw, 10);
+  f = (v - vmin) / (vmax - vmin);
+  col(0.86, 0.66, 0.30); rf(bx0, y + 9, bw*f, 10);
+  col(0.88, 0.85, 0.78); rf(bx0 + bw*f - 2, y + 5, 4, 18);
+  col(0.36, 0.38, 0.40); ro(bx0, y + 9, bw, 10);
+  col(0.09, 0.10, 0.11); rf(bx0 + bw + 10, y + 3, vw, 22);
+  col(0.36, 0.38, 0.40); ro(bx0 + bw + 10, y + 3, vw, 22);
+  decs == 0 ? sprintf(#pstr, "%d %s", floor(v + 0.5), unit) : sprintf(#pstr, "%.1f %s", v, unit);
+  fnt(3, 12, 'b'); col(0.86, 0.66, 0.30); txtr(bx0 + bw + 10, y + 3, vw, 22, #pstr);
+  // mouse
+  click && hit(bx0 - 4, y + 2, bw + vw + 20, rowh - 4) ? (
+    dbl ? ( v = vdef; drag_idx = -1; ) : ( drag_idx = idx; drag_x0 = mx; drag_v0 = v; );
+  );
+  lmb && drag_idx == idx ? (
+    dv = (mx - drag_x0) / bw * (vmax - vmin) * (shift ? 0.1 : 1);
+    v = min(vmax, max(vmin, drag_v0 + dv));
+    decs == 0 ? (v = floor(v + 0.5)) : (v = floor(v*10 + 0.5)/10);
+  );
+  v;
+);
+
+o_mix = s_mix; o_dist = s_dist; o_air = s_air; o_wd = s_width; o_lc = s_lowcut; o_pre = s_pre;
+s_mix    = prow(0, "MIX",       s_mix,    0, 100, 20.6, "%", 1);
+s_dist   = prow(1, "DISTANCE",  s_dist, -12,   6,    0, "dB", 1);
+s_air    = prow(2, "AIR",       s_air,    0, 100,   60, "%", 0);
+s_width  = prow(3, "WIDTH",     s_width,  0, 150,  100, "%", 0);
+s_lowcut = prow(4, "LOW CUT",   s_lowcut,20, 300,   90, "Hz", 0);
+s_pre    = prow(5, "PRE-DELAY", s_pre,   30, 100,   40, "ms", 0);
+o_mix != s_mix ? ( slider_automate(s_mix); need_upd = 1; );
+o_dist != s_dist ? ( slider_automate(s_dist); need_upd = 1; );
+o_air != s_air ? ( slider_automate(s_air); need_upd = 1; );
+o_wd != s_width ? ( slider_automate(s_width); need_upd = 1; );
+o_lc != s_lowcut ? ( slider_automate(s_lowcut); need_upd = 1; );
+o_pre != s_pre ? ( slider_automate(s_pre); need_upd = 1; );
+release ? drag_idx = -1;
+
+// ---- reverb only toggle ----
+ty = py + rowh*6 + 12;
+s_wetonly ? col(0.85, 0.30, 0.22) : col(0.20, 0.22, 0.24); rf(px - 6, ty, 150, 26);
+col(0.36, 0.38, 0.40); ro(px - 6, ty, 150, 26);
+fnt(3, 11, 'b'); s_wetonly ? col(1, 1, 1) : col(0.88, 0.85, 0.78); txtc(px - 6, ty, 150, 26, "REVERB ONLY");
+click && hit(px - 6, ty, 150, 26) ? ( s_wetonly = !s_wetonly; slider_automate(s_wetonly); );
+
+// ---- response display (0..300 ms, dB) ----
+dx = px + lw + bw + vw + 40; dy = 56; dw = ww - dx - 96; dh = 200;
+col(0.09, 0.10, 0.11); rf(dx, dy, dw, dh);
+col(0.36, 0.38, 0.40); ro(dx, dy, dw, dh);
+fnt(2, 10, 0); col(0.52, 0.55, 0.58); txt(dx + 6, dy + 4, "RESPONSE  0-300 MS");
+dtop = -36; dbot = -100;
+function ydb(v) ( dy + dh - 4 - (min(dtop, max(dbot, v)) - dbot) / (dtop - dbot) * (dh - 20); );
+er_db_eff = -8.4 + s_dist;
+// tail
+col(0.45, 0.62, 0.80);
+t = s_pre; lastx = dx + t/300*dw; lasty = ydb(air_tail - 44.2);
+ln(lastx, ydb(dbot), lastx, lasty);
+while (t < 300 ? (
+  t += 4;
+  nx = dx + t/300*dw; ny = ydb(air_tail - 44.2 - 60*(t - s_pre)/1000/air_rt);
+  ln(lastx, lasty, nx, ny); lastx = nx; lasty = ny; 1) : 0);
+// early reflections
+i = 0;
+loop(NTAP,
+  gl_db = er_db_eff - 41.2 + 20*log10(abs(m_tlg[i]) / gref0 + 0.0000001);
+  gr_db = er_db_eff - 41.2 + 20*log10(abs(m_trg[i]) / gref0 + 0.0000001);
+  col(0.86, 0.66, 0.30); gfx_a = 0.85;
+  xx = dx + m_tlms[i]/300*dw; ln(xx, ydb(dbot), xx, ydb(gl_db));
+  col(0.88, 0.85, 0.78); gfx_a = 0.55;
+  xx = dx + m_trms[i]/300*dw + 1; ln(xx, ydb(dbot), xx, ydb(gr_db));
+  i += 1;
+);
+gfx_a = 1;
+fnt(2, 10, 0);
+col(0.86, 0.66, 0.30); txt(dx + 2, dy + dh + 6, "EARLY L");
+col(0.88, 0.85, 0.78); txt(dx + 60, dy + dh + 6, "EARLY R");
+col(0.45, 0.62, 0.80); txt(dx + 118, dy + dh + 6, "TAIL");
+sprintf(#rt, "TAIL %.2f S", air_rt); col(0.52, 0.55, 0.58); txtr(dx, dy + 2, dw, 16, #rt);
+
+// ---- meters ----
+function meter(x, label, v) local(db, f, h0)
+(
+  h0 = 200; col(0.09, 0.10, 0.11); rf(x, 56, 16, h0); col(0.36, 0.38, 0.40); ro(x, 56, 16, h0);
+  db = 20*log10(v + 0.0000000001); f = min(1, max(0, (db + 60) / 60));
+  col(0.45, 0.62, 0.80); rf(x + 2, 56 + h0 - 2 - (h0 - 4)*f, 12, (h0 - 4)*f);
+  fnt(4, 9, 0); col(0.52, 0.55, 0.58); txtc(x - 4, 56 + h0 + 4, 24, 14, label);
+);
+meter(ww - 82, "IN", meter_in);
+meter(ww - 56, "REV", meter_wet);
+meter(ww - 30, "OUT", meter_out);
+
+// footer / banner
+s_wetonly ? (
+  col(0.85, 0.30, 0.22); rf(0, hh - 22, ww, 22);
+  fnt(3, 11, 'b'); col(1, 1, 1); txtc(0, hh - 22, ww, 22, "REVERB ONLY — YOU HEAR ONLY WHAT IS ADDED");
+) : (
+  fnt(2, 10, 0); col(0.52, 0.55, 0.58);
+  txt(16, hh - 18, "DOUBLE-CLICK = DEFAULT   SHIFT-DRAG = FINE   AIR 0 % = A, 60 % = B");
+);
+prev_lmb = lmb;

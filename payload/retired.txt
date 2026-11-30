@@ -1,0 +1,3 @@
+-- Lua patterns of retired script file names (renamed or removed scripts)
+^%a+_Separation_voix_fond%.lua$
+^%a+_Separation_voix_fond %(A qualite%)%.lua$

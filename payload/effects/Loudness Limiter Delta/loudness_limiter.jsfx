@@ -1,0 +1,409 @@
+desc:Loudness Limiter Delta v1 (true-peak limiter, target loudness, LUFS / PPM meters)
+//author: Samahita
+//license: MIT
+//tags: limiter true peak loudness LUFS EBU R128 BS.1770 meter mastering voice
+//
+// Signal: fixed Gain -> true-peak limiter (4x oversampled detection, 2x above 96 kHz),
+//   1.5 ms lookahead, gain never above what each peak requires, release Auto (fast for
+//   isolated peaks, slow when reduction lasts) / Fast 40 ms / Slow 400 ms. Stereo linked.
+// Help to reach the target: integrated loudness of the OUTPUT (BS.1770-4 gating);
+//   "Apply" adds (target - integrated) to Gain and restarts the measurement.
+// Meters: momentary (400 ms), short-term (3 s), integrated, LRA (EBU Tech 3342),
+//   true peak max, digital PPM in/out (20 dB / 1.7 s fall), gain reduction, 60 s history.
+// Nothing is raised automatically: the only moving part is the limiter, which only lowers peaks.
+// Latency 78 samples at 48 kHz (1.6 ms), compensated by REAPER.
+
+slider1:0<-12,24,0.1>-Gain (dB)
+slider2:-1.5<-6,0,0.1>-Ceiling (dBTP)
+slider3:-15<-30,-8,0.5>-Target (LUFS)
+slider4:0<0,2,1{Auto,Fast,Slow}>-Release
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+@init
+gfx_ext_retina = 1;
+
+// ---------------- sizes ----------------
+OVER = srate < 96000 ? 4 : 2;
+TAPS = 12; NT = TAPS * OVER;
+DLY = OVER == 4 ? 6 : 3;                 // true-peak detection delay (samples)
+LA = max(1, floor(0.0015 * srate + 0.5)); // lookahead
+LAT = DLY + LA;
+XM = 255;                                // input / output rings (256)
+QM = 1023;                               // deque ring
+
+// ---------------- memory ----------------
+HC = 0;                       // FIR (<= 48)
+XR0 = 1024; XR1 = XR0 + 256;  // input rings
+OR0 = XR1 + 256; OR1 = OR0 + 256;   // output rings (true-peak meter)
+DQV = OR1 + 256; DQI = DQV + 1024;  // monotonic deque (sliding minimum)
+CRR = DQI + 1024;                   // moving average ring (<= 512)
+BLK = CRR + 1024;                   // 100 ms block powers (ring of 32)
+HIP = BLK + 64; HIN = HIP + 1024;   // integrated histogram: power sum / count (750 bins of 0.1 LU)
+HSP = HIN + 1024; HSN = HSP + 1024; // short-term histogram (LRA)
+HS = HSN + 1024; HM = HS + 1024; HG = HM + 1024;   // 60 s history (600 x 100 ms)
+WG = HG + 1024;                     // 30 s of "reduction > 3 dB" flags (300)
+
+TINY = 0.00000000000000000001;
+
+// ---------------- true-peak FIR (Kaiser windowed sinc, beta 6) ----------------
+function bessel_i0(x) local(s, t, m) (
+  s = 1; t = 1; m = 1;
+  while (t > 0.000000000001 * s ? ( t *= sqr(x / 2 / m); s += t; m += 1; 1 ) : 0);
+  s;
+);
+i = 0; hsum = 0;
+loop(NT,
+  u = i - (NT - 1) / 2;
+  sn = u == 0 ? 1 : sin($pi * u / OVER) / ($pi * u / OVER);
+  HC[i] = sn / OVER * bessel_i0(6 * sqrt(max(0, 1 - sqr(2 * u / (NT - 1))))) / bessel_i0(6);
+  hsum += HC[i]; i += 1;
+);
+i = 0; loop(NT, HC[i] *= OVER / hsum; i += 1;);
+
+// ---------------- K-weighting (BS.1770, any sample rate) ----------------
+kf0 = 1681.974450955533; kG = 3.999843853973347; kQ = 0.7071752369554196;
+kK = tan($pi * kf0 / srate); kVh = pow(10, kG / 20); kVb = pow(kVh, 0.4996667741545416);
+ka0 = 1 + kK / kQ + kK * kK;
+kb10 = (kVh + kVb * kK / kQ + kK * kK) / ka0; kb11 = 2 * (kK * kK - kVh) / ka0; kb12 = (kVh - kVb * kK / kQ + kK * kK) / ka0;
+ka11 = 2 * (kK * kK - 1) / ka0; ka12 = (1 - kK / kQ + kK * kK) / ka0;
+kf0 = 38.13547087602444; kQ = 0.5003270373238773; kK = tan($pi * kf0 / srate);
+ka0 = 1 + kK / kQ + kK * kK;
+ka21 = 2 * (kK * kK - 1) / ka0; ka22 = (1 - kK / kQ + kK * kK) / ka0;
+
+function kweight(x) instance(s1x1, s1x2, s1y1, s1y2, s2x1, s2x2, s2y1, s2y2) local(y1, y2) (
+  y1 = kb10 * x + kb11 * s1x1 + kb12 * s1x2 - ka11 * s1y1 - ka12 * s1y2;
+  s1x2 = s1x1; s1x1 = x; s1y2 = s1y1; s1y1 = y1;
+  y2 = y1 - 2 * s2x1 + s2x2 - ka21 * s2y1 - ka22 * s2y2;
+  s2x2 = s2x1; s2x1 = y1; s2y2 = s2y1; s2y1 = y2;
+  y2;
+);
+
+// ---------------- helpers ----------------
+function lufs(p) ( -0.691 + 10 * log10(max(p, TINY)); );
+function bin_of(lv) ( max(0, min(749, floor((lv + 70) * 10))); );
+// polyphase true peak of the interval ending DLY samples ago (ring R, write position w)
+function tp_ring(rg, wp) local(p, j, s, m) (
+  m = abs(rg[(wp - DLY) & XM]);
+  p = 0;
+  loop(OVER,
+    s = 0; j = 0;
+    loop(TAPS, s += HC[j * OVER + p] * rg[(wp - j) & XM]; j += 1;);
+    m = max(m, abs(s));
+    p += 1;
+  );
+  m;
+);
+
+function reset_meters() (
+  memset(BLK, 0, 32); memset(HIP, 0, 750); memset(HIN, 0, 750); memset(HSP, 0, 750); memset(HSN, 0, 750);
+  nblk = 0; bpos = 0; bacc = 0; bcnt = 0;
+  Lm = Ls = Li = -100; lra = 0; tpmax = 0; tpmax_in = 0;
+  memset(HS, 0, 600); memset(HM, 0, 600); memset(HG, 0, 600); hpos = 0;
+  memset(WG, 0, 300); wpos3 = 0; wcount = 0;
+);
+
+function update() (
+  gin_t = pow(10, slider1 / 20);
+  ceilg = pow(10, (slider2 - 0.05) / 20);
+  target = slider3;
+  rmode = slider4;
+  pdc_delay = LAT; pdc_bot_ch = 0; pdc_top_ch = 2;
+);
+
+AF = exp(-1 / (0.040 * srate)); ASL = exp(-1 / (0.400 * srate)); ASUS = exp(-1 / (0.200 * srate));
+AGS = exp(-1 / (0.020 * srate));               // gain change smoothing
+PPMF = pow(10, -20 / 20 / (1.7 * srate));      // PPM fall 20 dB in 1.7 s
+BLEN = floor(0.1 * srate + 0.5);               // 100 ms block
+
+// ---------------- drawing helpers (logical coordinates, sc = Retina) ----------------
+function R(x, y, ww, hh)  ( gfx_rect(x * sc, y * sc, ww * sc, hh * sc); );
+function RO(x, y, ww, hh) ( gfx_rect(x * sc, y * sc, ww * sc, hh * sc, 0); );
+function L(x1, y1, x2, y2) ( gfx_line(x1 * sc, y1 * sc, x2 * sc, y2 * sc, 1); );
+function mv(x, y)       ( gfx_x = x * sc; gfx_y = y * sc; );
+function msr(s)         ( gfx_measurestr(s, mw, mh); mw /= sc; mh /= sc; );
+function setc(c_r, c_g, c_b, c_a) ( gfx_r = c_r; gfx_g = c_g; gfx_b = c_b; gfx_a = c_a; );
+function clamp(v, lo, hi) ( min(hi, max(lo, v)); );
+function inrect(x, y, ww, hh) ( mxx >= x && mxx < x + ww && myy >= y && myy < y + hh; );
+function text_c(x, y, ww, s) local(tw) ( msr(s); tw = mw; mv(x + (ww - tw) / 2, y); gfx_drawstr(s); );
+function text_r(x, y, s) ( msr(s); mv(x - mw, y); gfx_drawstr(s); );
+function button(x, y, ww, hh, label, active, hot) local(tw, th) (
+  active ? (hot ? setc(0.85, 0.30, 0.22, 1) : setc(0.86, 0.66, 0.30, 1)) : setc(0.20, 0.22, 0.24, 1);
+  R(x, y, ww, hh);
+  setc(0.36, 0.38, 0.40, 1); RO(x, y, ww, hh);
+  active ? setc(0.10, 0.09, 0.07, 1) : setc(0.88, 0.85, 0.78, 1);
+  msr(label); tw = mw; th = mh; mv(x + (ww - tw) / 2, y + (hh - th) / 2); gfx_drawstr(label);
+  click && inrect(x, y, ww, hh);
+);
+function valuebox(x, y, ww, hh, s, active) (
+  setc(0.11, 0.12, 0.13, 1); R(x, y, ww, hh);
+  active ? setc(0.86, 0.66, 0.30, 1) : setc(0.36, 0.38, 0.40, 1); RO(x, y, ww, hh);
+  gfx_setfont(1); setc(0.86, 0.66, 0.30, 1); text_c(x, y + (hh - 14) / 2, ww, s);
+);
+
+// ---------------- state ----------------
+n = -1; gin = pow(10, slider1 / 20);
+cur = 1; sus = 1; acc = LA + 1;
+i = 0; loop(LA + 1, CRR[i] = 1; i += 1;);
+qh = 0; qt = 0;
+pk0 = pk1 = pi0 = pi1 = 0; grnow = 0; grblk = 0;
+reset_meters();
+update();
+
+@slider
+update();
+
+@sample
+n += 1;
+gin = AGS * gin + (1 - AGS) * gin_t;
+
+// ----- input rings and true-peak detection -----
+XR0[n & XM] = spl0; XR1[n & XM] = spl1;
+pk = max(tp_ring(XR0, n), tp_ring(XR1, n)) * gin;
+rq = pk <= ceilg ? 1 : ceilg / pk;
+
+// ----- sliding minimum over the lookahead (monotonic deque) -----
+while (qt != qh && DQV[(qt - 1) & QM] >= rq ? ( qt = (qt - 1) & QM; 1 ) : 0);
+DQV[qt] = rq; DQI[qt] = n; qt = (qt + 1) & QM;
+while (DQI[qh] <= n - (LA + 1) ? ( qh = (qh + 1) & QM; 1 ) : 0);
+mn = DQV[qh];
+
+// ----- release -----
+mn < cur ? cur = mn : (
+  rmode == 0 ? ( w8 = clamp((1 - sus) * 8, 0, 1); ra = AF * (1 - w8) + ASL * w8; ) : rmode == 1 ? ra = AF : ra = ASL;
+  cur = ra * cur + (1 - ra) * mn;
+);
+sus = ASUS * sus + (1 - ASUS) * cur;
+
+// ----- smoothing (moving average over the lookahead) and output -----
+ci = n % (LA + 1);
+acc += cur - CRR[ci]; CRR[ci] = cur;
+g = acc / (LA + 1);
+o0 = XR0[(n - LAT) & XM] * gin * g;
+o1 = XR1[(n - LAT) & XM] * gin * g;
+spl0 = o0; spl1 = o1;
+
+// ----- meters -----
+grnow = -20 * log10(max(g, 0.000001)); grblk = max(grblk, grnow);
+pi0 = max(abs(XR0[(n - LAT) & XM]) * gin, pi0 * PPMF); pi1 = max(abs(XR1[(n - LAT) & XM]) * gin, pi1 * PPMF);
+pk0 = max(abs(o0), pk0 * PPMF); pk1 = max(abs(o1), pk1 * PPMF);
+OR0[n & XM] = o0; OR1[n & XM] = o1;
+tpmax = max(tpmax, max(tp_ring(OR0, n), tp_ring(OR1, n)));
+z0 = k0.kweight(o0); z1 = k1.kweight(o1);
+bacc += z0 * z0 + z1 * z1; bcnt += 1;
+bcnt >= BLEN ? (
+  BLK[bpos] = bacc / BLEN; bpos = (bpos + 1) & 31; nblk += 1; bacc = 0; bcnt = 0;
+  // momentary (4 blocks) / short-term (30 blocks)
+  pm = 0; j = 0; loop(min(4, nblk), pm += BLK[(bpos - 1 - j) & 31]; j += 1;); pm /= min(4, nblk);
+  ps = 0; j = 0; loop(min(30, nblk), ps += BLK[(bpos - 1 - j) & 31]; j += 1;); ps /= min(30, nblk);
+  Lm = lufs(pm); Ls = lufs(ps);
+  // integrated (gated 400 ms blocks, 75 % overlap)
+  nblk >= 4 && Lm > -70 ? ( b = bin_of(Lm); HIP[b] += pm; HIN[b] += 1; );
+  sp = 0; sn = 0; b = 0; loop(750, sp += HIP[b]; sn += HIN[b]; b += 1;);
+  sn > 0 ? (
+    rel = lufs(sp / sn) - 10; sp = 0; sn = 0;
+    b = bin_of(rel); loop(750 - b, sp += HIP[b]; sn += HIN[b]; b += 1;);
+    Li = sn > 0 ? lufs(sp / sn) : -100;
+  );
+  // LRA (short-term values, gates -70 / -20, 10th-95th percentile)
+  nblk >= 30 && Ls > -70 ? ( b = bin_of(Ls); HSP[b] += ps; HSN[b] += 1; );
+  sp = 0; sn = 0; b = 0; loop(750, sp += HSP[b]; sn += HSN[b]; b += 1;);
+  sn > 0 ? (
+    rel = lufs(sp / sn) - 20; b0 = bin_of(rel);
+    tot = 0; b = b0; loop(750 - b0, tot += HSN[b]; b += 1;);
+    c10 = c95 = -1; cum = 0; b = b0;
+    loop(750 - b0,
+      cum += HSN[b];
+      c10 < 0 && cum >= 0.10 * tot ? c10 = b;
+      c95 < 0 && cum >= 0.95 * tot ? c95 = b;
+      b += 1;
+    );
+    lra = c95 >= 0 && c10 >= 0 ? (c95 - c10) / 10 : 0;
+  );
+  // history and limiter workload (share of the last 30 s with > 3 dB of reduction)
+  HS[hpos] = Ls; HM[hpos] = Lm; HG[hpos] = grblk; hpos = (hpos + 1) % 600;
+  wcount -= WG[wpos3]; WG[wpos3] = grblk > 3; wcount += WG[wpos3]; wpos3 = (wpos3 + 1) % 300;
+  grblk = 0;
+);
+
+@gfx 980 460
+sc = gfx_ext_retina > 1 ? gfx_ext_retina : 1;
+gfx_setfont(1, "Arial", 13 * sc);
+gfx_setfont(2, "Arial", 11 * sc);
+gfx_setfont(3, "Arial", 17 * sc, 'b');
+gfx_setfont(4, "Arial", 40 * sc, 'b');
+gfx_setfont(5, "Arial", 15 * sc, 'b');
+
+mxx = mouse_x / sc; myy = mouse_y / sc;
+mdown = mouse_cap & 1; click = mdown && !last_down; fine = (mouse_cap & 8) ? 0.2 : 1;
+frame += 1;
+W = gfx_w / sc; H = gfx_h / sc;
+
+// ----- layout -----
+by = H - 44;                        // bottom bar
+lx = 16; lw = 270;                  // left panel
+gx0 = 302; gy0 = 50; gx1 = W - 250; gy1 = by - 16;   // history graph
+mx0 = W - 236;                      // meters
+
+// ----- mouse: value boxes (vertical drag), double-click = default -----
+click ? (
+  hit = 0;
+  inrect(lx + 150, 136, 110, 26) ? hit = 3;        // target
+  inrect(lx + 70, by + 9, 96, 26) ? hit = 1;       // gain
+  inrect(lx + 270, by + 9, 104, 26) ? hit = 2;     // ceiling
+  hit ? (
+    hit == last_hit && frame - last_t < 11 ? (
+      hit == 1 ? slider1 = 0; hit == 2 ? slider2 = -1.5; hit == 3 ? slider3 = -15;
+      slider_automate(slider1); slider_automate(slider2); slider_automate(slider3); update(); hit = 0;
+    );
+    last_hit = hit; last_t = frame; drag = hit; dy_0 = myy;
+    drag == 1 ? dv0 = slider1; drag == 2 ? dv0 = slider2; drag == 3 ? dv0 = slider3;
+  );
+);
+mdown && drag ? (
+  ddv = (dy_0 - myy) * fine;
+  drag == 1 ? ( slider1 = floor(clamp(dv0 + ddv * 0.1, -12, 24) * 10 + 0.5) / 10; slider_automate(slider1); );
+  drag == 2 ? ( slider2 = floor(clamp(dv0 + ddv * 0.05, -6, 0) * 10 + 0.5) / 10; slider_automate(slider2); );
+  drag == 3 ? ( slider3 = floor(clamp(dv0 + ddv * 0.1, -30, -8) * 2 + 0.5) / 2; slider_automate(slider3); );
+  update();
+);
+!mdown ? drag = 0;
+
+// ----- background -----
+setc(0.14, 0.15, 0.17, 1); R(0, 0, W, H);
+setc(0.10, 0.11, 0.12, 1); R(0, 0, W, 34);
+setc(0.86, 0.66, 0.30, 1); R(0, 34, W, 1);
+setc(0.10, 0.11, 0.12, 1); R(0, by, W, H - by); setc(0.36, 0.38, 0.40, 1); R(0, by, W, 1);
+gfx_setfont(3); setc(0.86, 0.66, 0.30, 1); mv(16, 8); gfx_drawstr("LOUDNESS LIMITER");
+setc(0.88, 0.85, 0.78, 1); gfx_drawstr("  Δ");
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(250, 13);
+sprintf(#sub, "true-peak limiter  ·  target loudness  ·  BS.1770 / EBU R128  ·  latency %.1f ms (compensated)", LAT / srate * 1000); gfx_drawstr(#sub);
+
+// ----- left panel: integrated + target -----
+setc(0.09, 0.10, 0.11, 1); R(lx, 46, lw, by - 58);
+setc(0.36, 0.38, 0.40, 1); RO(lx, 46, lw, by - 58);
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(lx + 12, 56); gfx_drawstr("INTEGRATED  (output)");
+gfx_setfont(4);
+dev = Li - target;
+Li > -70 ? ( abs(dev) <= 1 ? setc(0.86, 0.66, 0.30, 1) : setc(0.88, 0.85, 0.78, 1); sprintf(#li, "%.1f", Li); ) : ( setc(0.36, 0.38, 0.40, 1); #li = "--.-"; );
+mv(lx + 12, 76); gfx_drawstr(#li);
+gfx_setfont(5); setc(0.52, 0.55, 0.58, 1); gfx_drawstr(" LUFS");
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(lx + 12, 143); gfx_drawstr("TARGET");
+valuebox(lx + 150, 136, 110, 26, sprintf(#tg, "%.1f LUFS", slider3), drag == 3);
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(lx + 12, 179); gfx_drawstr("GAIN TO TARGET");
+gfx_setfont(5);
+Li > -70 ? ( setc(0.88, 0.85, 0.78, 1); sprintf(#gt, "%+.1f dB", target - Li); ) : ( setc(0.36, 0.38, 0.40, 1); #gt = "play to measure"; );
+text_r(lx + 258, 175, #gt);
+gfx_setfont(1);
+button(lx + 12, 204, 150, 28, "Apply gain", Li > -70 && abs(dev) > 0.05, 0) && Li > -70 ? (
+  slider1 = floor(clamp(slider1 + target - Li, -12, 24) * 10 + 0.5) / 10; slider_automate(slider1); update(); reset_meters();
+);
+button(lx + 170, 204, 88, 28, "Reset", 0, 0) ? reset_meters();
+setc(0.36, 0.38, 0.40, 1); L(lx + 12, 246, lx + lw - 12, 246);
+function readout(x, y, label, s, hot) (
+  gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(x, y); gfx_drawstr(label);
+  gfx_setfont(5); hot ? setc(0.85, 0.30, 0.22, 1) : setc(0.88, 0.85, 0.78, 1); mv(x, y + 15); gfx_drawstr(s);
+);
+Lm > -70 ? sprintf(#m1, "%.1f LUFS", Lm) : #m1 = "--";
+Ls > -70 ? sprintf(#m2, "%.1f LUFS", Ls) : #m2 = "--";
+sprintf(#m3, "%.1f LU", lra);
+tpd = 20 * log10(tpmax + TINY); tpd < -99 ? #m4 = "--" : sprintf(#m4, "%+.1f dBTP", tpd);
+readout(lx + 12, 256, "MOMENTARY", #m1, 0);
+readout(lx + 140, 256, "SHORT-TERM", #m2, 0);
+readout(lx + 12, 298, "LOUDNESS RANGE", #m3, 0);
+readout(lx + 140, 298, "TRUE PEAK MAX", #m4, tpd > slider2 + 0.05);
+
+// ----- history graph (60 s) -----
+setc(0.09, 0.10, 0.11, 1); R(gx0, gy0, gx1 - gx0, gy1 - gy0);
+gw = gx1 - gx0 - 36; ghh = gy1 - gy0 - 20;
+grh = 54;                                   // reduction strip (top)
+ly0 = gy0 + grh + 8; lh = ghh - grh - 8;    // loudness area
+ltop = -5; lbot = -45;
+function ly(v) ( ly0 + clamp((ltop - v) / (ltop - lbot), 0, 1) * lh; );
+gfx_setfont(2);
+v = -10; loop(7, yy = ly(v); setc(1, 1, 1, 0.07); L(gx0, yy, gx0 + gw, yy); setc(0.52, 0.55, 0.58, 1); sprintf(#lb, "%d", v); text_r(gx1 - 6, yy - 6, #lb); v -= 5;);
+// target band
+setc(0.86, 0.66, 0.30, 0.10); R(gx0, ly(target + 1), gw, ly(target - 1) - ly(target + 1));
+setc(0.86, 0.66, 0.30, 0.8); L(gx0, ly(target), gx0 + gw, ly(target));
+// curves
+k = 1;
+loop(599,
+  i1 = (hpos + k - 1) % 600; i2 = (hpos + k) % 600;
+  xa = gx0 + (k - 1) / 599 * gw; xb = gx0 + k / 599 * gw;
+  HM[i1] < -1 && HM[i2] < -1 && HM[i1] > -90 && HM[i2] > -90 ? ( setc(0.45, 0.62, 0.80, 0.55); L(xa, ly(HM[i1]), xb, ly(HM[i2])); );
+  HS[i1] < -1 && HS[i2] < -1 && HS[i1] > -90 && HS[i2] > -90 ? ( setc(0.88, 0.85, 0.78, 1); L(xa, ly(HS[i1]), xb, ly(HS[i2])); );
+  HG[i2] > 0.05 ? ( HG[i2] > 3 ? setc(0.85, 0.30, 0.22, 0.9) : setc(0.86, 0.66, 0.30, 0.9); R(xb - 0.5, gy0 + 2, max(1, gw / 599 + 0.5), clamp(HG[i2] / 9, 0, 1) * (grh - 4)); );
+  k += 1;
+);
+setc(0.36, 0.38, 0.40, 1); L(gx0, gy0 + grh, gx0 + gw, gy0 + grh);
+setc(0.52, 0.55, 0.58, 1);
+setc(0.09, 0.10, 0.11, 0.85); R(gx0 + 2, gy0 + 2, 150, 15); setc(0.52, 0.55, 0.58, 1);
+mv(gx0 + 6, gy0 + 4); gfx_drawstr("GAIN REDUCTION (0-9 dB)");
+setc(0.10, 0.11, 0.12, 1); R(gx0, gy0 + ghh, gx1 - gx0, 20);
+setc(0.52, 0.55, 0.58, 1);
+mv(gx0 + 4, gy0 + ghh + 4); gfx_drawstr("-60 s"); mv(gx0 + gw / 2 - 12, gy0 + ghh + 4); gfx_drawstr("-30 s"); mv(gx0 + gw - 10, gy0 + ghh + 4); gfx_drawstr("0");
+// legend
+setc(0.09, 0.10, 0.11, 0.85); R(gx0 + gw - 150, ly0 + 4, 146, 44);
+setc(0.88, 0.85, 0.78, 1); mv(gx0 + gw - 144, ly0 + 8); gfx_drawstr("— short-term (3 s)");
+setc(0.45, 0.62, 0.80, 1); mv(gx0 + gw - 144, ly0 + 21); gfx_drawstr("— momentary (400 ms)");
+setc(0.86, 0.66, 0.30, 1); mv(gx0 + gw - 144, ly0 + 34); gfx_drawstr("— target");
+setc(0.36, 0.38, 0.40, 1); RO(gx0, gy0, gx1 - gx0, gy1 - gy0);
+
+// ----- meters: IN (PPM) | GR | OUT (PPM) -----
+setc(0.10, 0.11, 0.12, 1); R(mx0, 46, 222, by - 58);
+mtop = 80; mbot = by - 46;
+function my(db) ( mtop + clamp(-db / 40, 0, 1) * (mbot - mtop); );
+function bar(x, pk, col) local(db) (
+  setc(0.09, 0.10, 0.11, 1); R(x, mtop, 10, mbot - mtop);
+  db = 20 * log10(pk + TINY);
+  col ? setc(0.45, 0.62, 0.80, 1) : setc(0.62, 0.70, 0.80, 0.7);
+  R(x, my(db), 10, mbot - my(db));
+  db > slider2 ? ( setc(0.85, 0.30, 0.22, 1); R(x, my(db), 10, max(2, my(slider2) - my(db))); );
+);
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1);
+text_c(mx0 + 6, 54, 40, "IN"); text_c(mx0 + 74, 54, 40, "GR"); text_c(mx0 + 142, 54, 40, "OUT");
+bar(mx0 + 14, pi0, 0); bar(mx0 + 27, pi1, 0);
+bar(mx0 + 148, pk0, 1); bar(mx0 + 161, pk1, 1);
+// scale
+v = 0; loop(9, yy = my(v); setc(0.52, 0.55, 0.58, 1); sprintf(#sv, "%d", v); text_c(mx0 + 40, yy - 6, 24, #sv); text_c(mx0 + 176, yy - 6, 26, #sv); v -= 5;);
+// ceiling marker
+setc(0.86, 0.66, 0.30, 1); L(mx0 + 144, my(slider2), mx0 + 176, my(slider2));
+// GR meter (top down, 0-12 dB)
+grd = grnow;
+setc(0.09, 0.10, 0.11, 1); R(mx0 + 84, mtop, 16, mbot - mtop);
+setc(0.86, 0.66, 0.30, 1); R(mx0 + 84, mtop, 16, clamp(grd / 12, 0, 1) * (mbot - mtop));
+v = 0; loop(5, yy = mtop + v / 12 * (mbot - mtop); setc(0.52, 0.55, 0.58, 1); sprintf(#gv, "%d", v); text_c(mx0 + 102, yy - 6, 20, #gv); v += 3;);
+gfx_setfont(1); setc(0.86, 0.66, 0.30, 1);
+sprintf(#gn, "%.1f", grd); text_c(mx0 + 72, mbot + 8, 40, #gn);
+pod = 20 * log10(max(pk0, pk1) + TINY); pod < -99 ? #po = "-inf" : sprintf(#po, "%.1f", pod); text_c(mx0 + 138, mbot + 8, 50, #po);
+pid = 20 * log10(max(pi0, pi1) + TINY); pid < -99 ? #pi = "-inf" : sprintf(#pi, "%.1f", pid); text_c(mx0 + 4, mbot + 8, 50, #pi);
+
+// ----- bottom bar: gain, ceiling, release, warning -----
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(lx, by + 16); gfx_drawstr("GAIN");
+valuebox(lx + 70, by + 9, 96, 26, sprintf(#gs, "%+.1f dB", slider1), drag == 1);
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(lx + 190, by + 16); gfx_drawstr("CEILING");
+valuebox(lx + 270, by + 9, 104, 26, sprintf(#cs, "%.1f dBTP", slider2), drag == 2);
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(lx + 398, by + 16); gfx_drawstr("RELEASE");
+gfx_setfont(1);
+button(lx + 460, by + 9, 60, 26, "Auto", rmode == 0, 0) ? ( slider4 = 0; slider_automate(slider4); update(); );
+button(lx + 524, by + 9, 60, 26, "Fast", rmode == 1, 0) ? ( slider4 = 1; slider_automate(slider4); update(); );
+button(lx + 588, by + 9, 60, 26, "Slow", rmode == 2, 0) ? ( slider4 = 2; slider_automate(slider4); update(); );
+work = wcount / max(1, min(300, nblk)) * 100;
+setc(0.36, 0.38, 0.40, 1); L(lx + 12, 340, lx + lw - 12, 340);
+gfx_setfont(2);
+nblk > 50 && work > 10 ? (
+  setc(0.85, 0.30, 0.22, 1); R(lx + 12, 350, 4, 44);
+  mv(lx + 24, 350); gfx_drawstr(sprintf(#w1, "Limiter > 3 dB  %.0f %% of the time:", work));
+  mv(lx + 24, 364); gfx_drawstr("too dynamic for this target. Compress");
+  mv(lx + 24, 378); gfx_drawstr("the voice track or lower the target.");
+) : (
+  setc(0.52, 0.55, 0.58, 1);
+  mv(lx + 12, 350); gfx_drawstr("Only peaks are lowered: nothing is");
+  mv(lx + 12, 364); gfx_drawstr("raised automatically. The level is set");
+  mv(lx + 12, 378); gfx_drawstr("once, with Gain (or Apply gain).");
+);
+
+last_down = mdown;

@@ -1,0 +1,559 @@
+desc:Voice De-noise Delta v1.4 (adaptive spectral de-noise, "Difference" listening)
+//author: Samahita
+//license: MIT
+//tags: restoration de-noise denoise noise reduction voice dialogue
+//
+// 64 psychoacoustic (ERB) bands, STFT 1024 / hop 256 (2048 / 512 above 64 kHz).
+// Stereo linked: one analysis on the mean power of both channels, the same gain on L and R
+//   (the stereo image never moves).
+// Noise estimate:
+//   - averaged in the pauses (frames close to the 8 s energy floor), capped to the recent floor;
+//     the floor ignores digital silence, the fades around it (0.3 s) and any level that is
+//     still moving (> 2 dB in 50 ms), so edited files with cut pauses are tracked too;
+//   - until the first real pause (2 s of floor), bands above 4 kHz use a per-band minimum
+//     statistic (1 s window), so the hiss is removed from the very first words;
+//   - or a learned profile (Learn button).
+// Gain: soft law measured on iZotope RX Voice De-noise:
+//   cut(dB) = min(Reduction, 5.0 * exp(-0.075 * (local SNR - 1.6 * Threshold)))
+//   with a decision-directed a priori SNR. The cut is deep only where the noise dominates
+//   and stays light under the voice, which keeps the voice bright.
+// Gain rise smoothed (30 ms) with a 4-frame look-ahead: the noise comes back gently and
+//   the attacks of words are never cut.
+// Threshold: higher = removes more (as in RX). 6 nodes shift it per frequency region.
+// Latency 43 ms at 48 kHz (2047 samples), compensated by REAPER.
+// Reduction 0 dB: output = input (exact reconstruction).
+
+slider1:0<-10,20,0.5>-Threshold (dB)
+slider2:12<0,40,0.5>-Reduction (dB)
+slider5:0<0,2,1{Adaptive,Learning,Learned}>-Noise profile
+slider6:0<0,1,1{Audio,Difference}>-Monitor
+slider7:0<-20,20,0.5>-Threshold node 1 (dB)
+slider8:0<-20,20,0.5>-Threshold node 2 (dB)
+slider9:0<-20,20,0.5>-Threshold node 3 (dB)
+slider10:0<-20,20,0.5>-Threshold node 4 (dB)
+slider11:0<-20,20,0.5>-Threshold node 5 (dB)
+slider12:0<-20,20,0.5>-Threshold node 6 (dB)
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+@init
+ext_noinit = 1;            // keep the noise estimate across playback start / seek
+gfx_ext_retina = 1;
+
+// ---------------- sizes ----------------
+FFTN = srate > 64000 ? 2048 : 1024;
+HOP = FFTN / 4; NH = FFTN / 2; NBND = 64;
+hop_s = HOP / srate;
+RS = 8192; RMASK = RS - 1;
+LOOK = 4;                  // look-ahead frames
+LAT = FFTN - 1 + LOOK * HOP;
+
+// ---------------- memory ----------------
+FB = 0;                    // FFT work buffer (never crosses a 65536 boundary)
+QZ0 = 65536; QZ1 = 81920;  // spectra waiting for the look-ahead (5 frames per channel)
+WIN = 131072;              // analysis / synthesis window
+BLO = WIN + 4096; BHI = BLO + 64; BCN = BHI + 64; FCB = BCN + 64;
+BINC = FCB + 64; GBIN = BINC + 2048;
+PBS = GBIN + 2048; THB = PBS + 64; THD = THB + 64; NFQ = THD + 64; NOF = NFQ + 8;
+DIN = NOF + 8; DNO = DIN + 64; DOU = DNO + 64;      // display data
+SIN = DOU + 64; SNO = SIN + 64; SOU = SNO + 64;     // display data, smoothed by the GUI
+QGN = SOU + 64;            // smoothed band gains of the last 5 frames
+GDX = QGN + 320; NBU = GDX + 64; MSS = NBU + 64; MSC = MSS + 64; MSB = MSC + 64;   // MSB: 9 x 64
+TMPB = MSB + 640;
+STB = 196608;              // shared analysis state
+NCV = STB; PRV = NCV + 64; PSN = PRV + 64; GBP = PSN + 64; LSU = GBP + 64; LRN = LSU + 64; ST = LRN + 64;
+FLR = STB + 4096; FLI = FLR + 8192; HR = FLI + 8192;
+STSZ = HR + 16 - STB;
+// ST: 0 acc, 1 floor pos, 2 floor count, 3 updates, 4 presence, 5 previous indicator,
+//     6 started, 7 learn frames, 8 has learned profile, 9 frames since digital silence,
+//     10 frame counter, 11 history pos, 12 history count, 13 previous frame live,
+//     14 min-stat started, 15 min-stat frames in current sub-window, 16 sub-window start, 17 sub-window count
+INR0 = 262144; OLA0 = INR0 + 8192; INR1 = OLA0 + 8192; OLA1 = INR1 + 8192;
+
+// ---------------- constants ----------------
+DD = 0.98;
+SIL = -110; MARG = 6; SPTHR = 12;
+AN = exp(-hop_s / 1.0);            // noise averaging, tau 1 s
+ARE = exp(-hop_s / 0.080);         // gain fall smoothing 80 ms
+AAT = exp(-hop_s / 0.030);         // gain rise smoothing 30 ms
+ASP = exp(-hop_s / 0.060);         // speech presence release 60 ms (display)
+AMS = exp(-hop_s / 0.030);         // min-statistic smoothing 30 ms
+WFL = floor(8.0 / hop_s);          // 8 s floor window
+RETRO = 0.3 / hop_s; SKIP = 0.3; STAT = 2; WARM = 2;
+MSV = max(1, floor(1.0 / hop_s / 8)); MSBIAS = 2.5; MSFMIN = 4000;
+LAWA = 5.0; LAWK = 0.075; LAWT = 1.6;
+KP = 0.25 / (NH * NH);             // |fft_real|^2 -> power (same scale as the prototype)
+KI = 1 / (2 * FFTN * 1.5);         // inverse FFT + Hann^2 overlap-add (hop N/4)
+TINY = 0.00000000000000000001;
+BIG = pow(10, 30);
+NINIT = pow(10, -10) / NBND;
+
+i = 0; loop(FFTN, WIN[i] = 0.5 - 0.5 * cos(2 * $pi * i / FFTN); i += 1;);
+
+// ---------------- ERB bands (40 Hz - 20 kHz) ----------------
+function erbn(x) ( 21.4 * log10(1 + 0.00437 * x); );
+function ierbn(e) ( (pow(10, e / 21.4) - 1) / 0.00437; );
+e0 = erbn(40); e1 = erbn(20000);
+b = 0;
+loop(NBND,
+  ea = ierbn(e0 + b * (e1 - e0) / NBND); eb = ierbn(e0 + (b + 1) * (e1 - e0) / NBND);
+  k = 0; while (k <= NH && k * srate / FFTN < ea ? (k += 1; 1) : 0); BLO[b] = k;
+  k = 0; while (k <= NH && k * srate / FFTN < eb ? (k += 1; 1) : 0); BHI[b] = k;
+  b == 0 ? BLO[b] = 0;
+  b == NBND - 1 ? BHI[b] = NH + 1;
+  BHI[b] <= BLO[b] ? ( k = min(NH, floor((ea + eb) / 2 * FFTN / srate + 0.5)); BLO[b] = k; BHI[b] = k + 1; );
+  BCN[b] = BHI[b] - BLO[b];
+  FCB[b] = sqrt(ea * eb);
+  b += 1;
+);
+memset(BINC, 0, NH + 1);
+b = 0; loop(NBND, k = BLO[b]; loop(BCN[b], BINC[k] += 1; k += 1;); b += 1;);
+k = 0; loop(NH + 1, BINC[k] = max(BINC[k], 1); k += 1;);
+
+// ---------------- state ----------------
+function reset_state() local(b) (
+  memset(STB, 0, STSZ);
+  b = 0; loop(NBND, NCV[b] = NINIT; PRV[b] = 1; MSC[b] = BIG; b += 1;);
+  ST[9] = 0;               // the stream start counts as the end of a digital silence
+);
+function clear_audio() (
+  memset(INR0, 0, RS); memset(OLA0, 0, RS); memset(INR1, 0, RS); memset(OLA1, 0, RS);
+  memset(QZ0, 0, 5 * FFTN); memset(QZ1, 0, 5 * FFTN);
+  ST[9] = 0;
+);
+
+// ---------------- parameters ----------------
+NFQ[0] = 80; NFQ[1] = 160; NFQ[2] = 400; NFQ[3] = 1250; NFQ[4] = 4000; NFQ[5] = 11000;
+function node_off(f) local(j, t, res) (
+  // threshold offset of the 6 nodes, linear in log-frequency, flat outside
+  f <= NFQ[0] ? res = NOF[0] : f >= NFQ[5] ? res = NOF[5] : (
+    j = 0; while (f > NFQ[j + 1] ? (j += 1; 1) : 0);
+    t = log(f / NFQ[j]) / log(NFQ[j + 1] / NFQ[j]);
+    res = NOF[j] + (NOF[j + 1] - NOF[j]) * t;
+  );
+  res;
+);
+function update() local(b) (
+  RED = slider2;
+  GMIN = pow(10, -RED / 20);
+  NOF[0] = slider7; NOF[1] = slider8; NOF[2] = slider9; NOF[3] = slider10; NOF[4] = slider11; NOF[5] = slider12;
+  b = 0;
+  loop(NBND,
+    THD[b] = slider1 + node_off(FCB[b]);
+    THB[b] = pow(10, THD[b] / 10 - 0.3);
+    b += 1;
+  );
+  // noise profile mode
+  mode = slider5;
+  mode == 1 && lastmode != 1 ? ( memset(LSU, 0, NBND); ST[7] = 0; );          // start learning
+  mode != 1 && lastmode == 1 ? (                                              // stop -> learned profile
+    ST[7] > 0 ? ( b = 0; loop(NBND, LRN[b] = LSU[b] / ST[7]; b += 1;); ST[8] = 1; );
+  );
+  lastmode = mode;
+  listen = slider6;
+  pdc_delay = LAT; pdc_bot_ch = 0; pdc_top_ch = 2;
+);
+
+// ---------------- STFT helpers ----------------
+function bandpow(add) local(b, k, s) (
+  b = 0;
+  loop(NBND,
+    s = 0; k = BLO[b];
+    loop(BCN[b],
+      k == 0 ? s += FB[0] * FB[0] : k == NH ? s += FB[1] * FB[1] : s += FB[2 * k] * FB[2 * k] + FB[2 * k + 1] * FB[2 * k + 1];
+      k += 1;
+    );
+    add ? PBS[b] += s * KP / BCN[b] : PBS[b] = s * KP / BCN[b];
+    b += 1;
+  );
+);
+function analyze_ch(src, qdst, add) local(i) (
+  i = 0; loop(FFTN, FB[i] = src[(fp0 + i) & RMASK] * WIN[i]; i += 1;);
+  fft_real(FB, FFTN); fft_permute(FB, NH);
+  memcpy(qdst, FB, FFTN);
+  bandpow(add);
+);
+function synth_ch(qsrc, dst) local(i, k, g) (
+  memcpy(FB, qsrc, FFTN);
+  FB[0] *= GBIN[0]; FB[1] *= GBIN[NH];
+  k = 1; loop(NH - 1, g = GBIN[k]; FB[2 * k] *= g; FB[2 * k + 1] *= g; k += 1;);
+  fft_ipermute(FB, NH); ifft_real(FB, FFTN);
+  i = 0; loop(FFTN, dst[(op0 + i) & RMASK] += FB[i] * WIN[i] * KI; i += 1;);
+);
+
+// ---------------- one STFT frame (both channels, linked) ----------------
+function do_frame() local(i, k, b, j, m, sl, ol, e, ef, fl, aa, nt, scl, okstab, live, wn, mn,
+                          snr, xr, gwv, sdb, gdb, g, gp, ssum, nsum, ind, ih, c, NBP)
+(
+  fp0 = (n - FFTN + 1) & RMASK;
+  m = ST[10]; sl = m % 5;
+  analyze_ch(INR0, QZ0 + sl * FFTN, 0);
+  !ismono ? ( analyze_ch(INR1, QZ1 + sl * FFTN, 1); b = 0; loop(NBND, PBS[b] *= 0.5; b += 1;); );
+  e = 0; b = 0; loop(NBND, e += PBS[b]; b += 1;);
+
+  // ---- noise floor (pauses), v1.1 rules ----
+  ef = max(10 * log10(e + TINY), SIL);
+  ST[6] == 0 ? ST[0] = ef : ST[0] = 0.8 * ST[0] + 0.2 * ef;
+  ef <= SIL + 3 ? (
+    ST[9] > 0 ? (     // entering digital silence: forget the fade that precedes it
+      while (ST[2] > 0 && FLI[(ST[1] - 1 + WFL) % WFL] >= m - RETRO ? ( ST[1] = (ST[1] - 1 + WFL) % WFL; ST[2] -= 1; 1 ) : 0);
+    );
+    ST[9] = 0;
+  ) : ST[9] += 1;
+  HR[ST[11]] = ST[0];
+  okstab = ST[12] >= 9 ? abs(ST[0] - HR[(ST[11] - 9) & 15]) < STAT : 1;   // level stable over ~50 ms
+  ST[11] = (ST[11] + 1) & 15; ST[12] = min(ST[12] + 1, 16);
+  ef > SIL + 3 && ST[9] * hop_s >= SKIP && okstab ? (
+    FLR[ST[1]] = ST[0]; FLI[ST[1]] = m; ST[1] = (ST[1] + 1) % WFL; ST[2] = min(ST[2] + 1, WFL);
+  );
+  fl = SIL;
+  ST[2] > 0 ? ( i = (ST[1] - ST[2] + WFL) % WFL; fl = FLR[i]; loop(ST[2] - 1, i = (i + 1) % WFL; fl = min(fl, FLR[i]);); );
+  ef < fl + MARG && ef > SIL + 3 && ST[2] * hop_s >= WARM ? (
+    aa = min(AN, 1 - 1 / (ST[3] + 2));
+    b = 0; loop(NBND, NCV[b] = aa * NCV[b] + (1 - aa) * PBS[b]; b += 1;);
+    ST[3] += 1;
+  );
+  ST[2] > 0 ? (
+    nt = 0; b = 0; loop(NBND, nt += NCV[b]; b += 1;);
+    nt = 10 * log10(nt + TINY);
+    nt > fl + MARG ? ( scl = pow(10, (fl + MARG - nt) / 10); b = 0; loop(NBND, NCV[b] *= scl; b += 1;); );
+  );
+
+  // ---- per-band minimum statistic (1 s in 8 sub-windows), used above 4 kHz before the first pause ----
+  live = ef > SIL + 3;
+  !live && ST[13] ? (       // start of a digital silence: forget the fade (current + newest sub-window)
+    b = 0; loop(NBND, MSC[b] = BIG; b += 1;); ST[15] = 0;
+    ST[17] > 0 ? ST[17] -= 1;
+  );
+  ST[13] = live;
+  live && ST[9] * hop_s >= SKIP ? (
+    b = 0;
+    loop(NBND,
+      MSS[b] = ST[14] ? AMS * MSS[b] + (1 - AMS) * PBS[b] : PBS[b];
+      MSC[b] = min(MSC[b], MSS[b]);
+      b += 1;
+    );
+    ST[14] = 1; ST[15] += 1;
+    ST[15] >= MSV ? (
+      j = (ST[16] + ST[17]) % 9; memcpy(MSB + j * 64, MSC, NBND); ST[17] += 1;
+      b = 0; loop(NBND, MSC[b] = BIG; b += 1;); ST[15] = 0;
+      ST[17] > 8 ? ( ST[16] = (ST[16] + 1) % 9; ST[17] -= 1; );
+    );
+  );
+  wn = ST[2] * hop_s >= WARM && ST[3] > 0;
+  b = 0;
+  loop(NBND,
+    ST[14] ? (
+      mn = MSC[b]; j = 0; loop(ST[17], mn = min(mn, MSB[((ST[16] + j) % 9) * 64 + b]); j += 1;);
+      mn *= MSBIAS; mn >= BIG ? mn = NINIT;
+    ) : mn = NINIT;
+    NBU[b] = wn ? NCV[b] : FCB[b] >= MSFMIN ? mn : NCV[b];
+    b += 1;
+  );
+  mode == 1 ? ( b = 0; loop(NBND, LSU[b] += PBS[b]; b += 1;); ST[7] += 1; );
+  NBP = (mode == 2 && ST[8]) ? LRN : NBU;
+
+  // ---- soft RX-like gain law on the decision-directed a priori SNR ----
+  ssum = nsum = 0; b = 0;
+  loop(NBND,
+    snr = PBS[b] / (NBP[b] + TINY);
+    ST[6] == 0 ? PSN[b] = snr;
+    xr = DD * PRV[b] * PRV[b] * PSN[b] + (1 - DD) * max(snr - 1, 0);
+    gwv = (xr / THB[b]) / (1 + xr / THB[b]);
+    PRV[b] = max(gwv, GMIN); PSN[b] = snr;
+    sdb = 10 * log10(max(xr, 0.000001));
+    gdb = min(RED, LAWA * exp(-LAWK * (sdb - LAWT * THD[b])));
+    g = pow(10, -gdb / 20);
+    ST[6] ? (                 // rise smoothed (30 ms), fall as before
+      gp = GBP[b];
+      g = g > gp ? gp + (g - gp) * (1 - AAT) : 0.5 * g + 0.5 * max(g, gp * ARE);
+    );
+    GBP[b] = g;
+    ssum += PBS[b] * BCN[b]; nsum += NBP[b] * BCN[b];
+    b += 1;
+  );
+  // voice presence (display only)
+  ind = 10 * log10(ssum / (nsum + TINY) + TINY) > SPTHR ? 1 : 0;
+  ih = max(ind, ST[5]); ST[5] = ind;
+  c = ST[4]; c = ih > c ? ih : ASP * c + (1 - ASP) * ih; ST[4] = c;
+  b = 0;
+  loop(NBND,
+    QGN[sl * 64 + b] = 0.25 * GBP[max(b - 1, 0)] + 0.5 * GBP[b] + 0.25 * GBP[min(b + 1, NBND - 1)];
+    b += 1;
+  );
+  ST[6] = 1; ST[10] += 1;
+
+  // ---- look-ahead: the oldest frame gets the max of its gain and the next 4 ----
+  m >= LOOK ? (
+    ol = (m + 1) % 5;
+    b = 0;
+    loop(NBND,
+      g = QGN[b]; j = 1; loop(4, g = max(g, QGN[j * 64 + b]); j += 1;);
+      GDX[b] = g;
+      b += 1;
+    );
+    memset(GBIN, 0, NH + 1);
+    b = 0; loop(NBND, k = BLO[b]; loop(BCN[b], GBIN[k] += GDX[b]; k += 1;); b += 1;);
+    k = 0; loop(NH + 1, GBIN[k] /= BINC[k]; k += 1;);
+    op0 = (fp0 - LOOK * HOP) & RMASK;
+    synth_ch(QZ0 + ol * FFTN, OLA0);
+    !ismono ? synth_ch(QZ1 + ol * FFTN, OLA1);
+  );
+
+  b = 0; loop(NBND, DIN[b] = PBS[b]; DNO[b] = NBP[b]; g = QGN[sl * 64 + b]; DOU[b] = PBS[b] * g * g; b += 1;);
+  vpres = c;
+);
+
+// ---------------- drawing helpers (logical coordinates, sc = Retina) ----------------
+function R(x, y, ww, hh)  ( gfx_rect(x * sc, y * sc, ww * sc, hh * sc); );
+function RO(x, y, ww, hh) ( gfx_rect(x * sc, y * sc, ww * sc, hh * sc, 0); );
+function L(x1, y1, x2, y2) ( gfx_line(x1 * sc, y1 * sc, x2 * sc, y2 * sc, 1); );
+function CI(x, y, rad, f) ( gfx_circle(x * sc, y * sc, rad * sc, f, 1); );
+function mv(x, y)       ( gfx_x = x * sc; gfx_y = y * sc; );
+function msr(s)         ( gfx_measurestr(s, mw, mh); mw /= sc; mh /= sc; );
+function setc(c_r, c_g, c_b, c_a) ( gfx_r = c_r; gfx_g = c_g; gfx_b = c_b; gfx_a = c_a; );
+function clamp(v, lo, hi) ( min(hi, max(lo, v)); );
+function inrect(x, y, ww, hh) ( mxx >= x && mxx < x + ww && myy >= y && myy < y + hh; );
+function text_c(x, y, ww, s) local(tw) ( msr(s); tw = mw; mv(x + (ww - tw) / 2, y); gfx_drawstr(s); );
+function button(x, y, ww, hh, label, active, hot) local(tw, th) (
+  active ? (hot ? setc(0.85, 0.30, 0.22, 1) : setc(0.86, 0.66, 0.30, 1)) : setc(0.20, 0.22, 0.24, 1);
+  R(x, y, ww, hh);
+  setc(0.36, 0.38, 0.40, 1); RO(x, y, ww, hh);
+  active ? setc(0.10, 0.09, 0.07, 1) : setc(0.88, 0.85, 0.78, 1);
+  msr(label); tw = mw; th = mh; mv(x + (ww - tw) / 2, y + (hh - th) / 2); gfx_drawstr(label);
+  click && inrect(x, y, ww, hh);
+);
+
+n = -1; monocnt = 0; wasmono = 0; ismono = 0; lastmode = 0; vpres = 0;
+pk0 = pk1 = pi0 = pi1 = 0;
+reset_state(); clear_audio();
+b = 0; loop(NBND, SIN[b] = SNO[b] = SOU[b] = -140; b += 1;);
+update();
+
+@slider
+update();
+
+@serialize
+// learned profile and current adaptive estimate are saved with the project
+sver = 2; file_var(0, sver);
+sver == 2 ? (
+  file_mem(0, LRN, NBND); file_mem(0, NCV, NBND); file_var(0, ST[3]); file_var(0, ST[8]);
+) : sver == 1 ? (          // v1.1 projects: two channel blocks, keep the left one
+  file_mem(0, LRN, NBND); file_mem(0, NCV, NBND); file_var(0, ST[3]); file_var(0, ST[8]);
+  file_mem(0, TMPB, NBND); file_mem(0, TMPB, NBND); file_var(0, tmpv); file_var(0, tmpv);
+);
+
+@block
+// playback start or jump: clear the audio buffers (the noise estimate is kept)
+playing = (play_state & 1) || (play_state & 4) ? 1 : 0;
+pjump = abs(play_position - lastpp - lastblk / srate) > 0.25;
+(playing && !lastplaying) || (playing && pjump) ? clear_audio();
+lastplaying = playing; lastpp = play_position; lastblk = samplesblock;
+
+@sample
+n += 1;
+pi0 = max(abs(spl0), pi0 * 0.99992); pi1 = max(abs(spl1), pi1 * 0.99992);
+INR0[n & RMASK] = spl0; INR1[n & RMASK] = spl1;
+// dual mono (voice): analyse and resynthesise one channel only; back to stereo at the first difference
+spl0 === spl1 ? monocnt += 1 : monocnt = 0;   // exact comparison (== has a tolerance in EEL2)
+ismono = monocnt > RS;
+ismono ? wasmono = 1 : wasmono ? ( memcpy(QZ1, QZ0, 5 * FFTN); memcpy(OLA1, OLA0, RS); wasmono = 0; );
+(n & (HOP - 1)) == HOP - 1 ? do_frame();
+q = (n - LAT) & RMASK;
+o0 = OLA0[q]; OLA0[q] = 0;
+ismono ? o1 = o0 : ( o1 = OLA1[q]; OLA1[q] = 0; );
+listen ? ( spl0 = INR0[q] - o0; spl1 = INR1[q] - o1; ) : ( spl0 = o0; spl1 = o1; );
+pk0 = max(abs(spl0), pk0 * 0.99992); pk1 = max(abs(spl1), pk1 * 0.99992);
+
+@gfx 980 440
+sc = gfx_ext_retina > 1 ? gfx_ext_retina : 1;
+gfx_setfont(1, "Arial", 13 * sc);
+gfx_setfont(2, "Arial", 11 * sc);
+gfx_setfont(3, "Arial", 17 * sc, 'b');
+
+mxx = mouse_x / sc; myy = mouse_y / sc;
+mdown = mouse_cap & 1; click = mdown && !last_down; fine = (mouse_cap & 8) ? 0.2 : 1;
+frame += 1;
+W = gfx_w / sc; H = gfx_h / sc;
+
+// ----- layout (RX-like: spectrum | threshold + reduction | IN / OUT) -----
+by = H - 40;                                      // bottom bar
+sx0 = 24; sy0 = 104; sx1 = W - 400; sy1 = by - 34; // spectrum frame (labels inside on the right / below)
+pw = sx1 - sx0 - 40; ph = sy1 - sy0;               // plot area
+tx = W - 336; rdx = W - 248;                       // threshold / reduction sliders (centres)
+ty0 = 136; ty1 = sy1 - 4;                          // slider travel
+mx0 = W - 160;                                     // meters panel
+
+dbtop = -20; dbbot = -130;
+function fxp(f) ( sx0 + log(f / 40) / log(20000 / 40) * pw; );
+function dyp(db) ( sy0 + clamp((dbtop - db) / (dbtop - dbbot), 0, 1) * ph; );
+function tpos(v, vmin, vmax) ( ty1 - (v - vmin) / (vmax - vmin) * (ty1 - ty0); );
+function noise_at(f) local(b) ( b = 0; while (b < NBND - 1 && FCB[b + 1] < f ? (b += 1; 1) : 0); SNO[b]; );
+
+// ----- mouse -----
+click ? (
+  hit = 0;
+  inrect(tx - 30, ty0 - 14, 60, ty1 - ty0 + 28) ? hit = 1;
+  inrect(rdx - 30, ty0 - 14, 60, ty1 - ty0 + 28) ? hit = 2;
+  j = 0; loop(6, nx = fxp(NFQ[j]); ny = dyp(noise_at(NFQ[j]) + slider1 + NOF[j]);
+    abs(mxx - nx) < 12 && abs(myy - ny) < 12 ? hit = 11 + j; j += 1;);
+  hit ? (
+    hit == last_hit && frame - last_t < 11 ? (     // double-click: default value
+      hit == 1 ? slider1 = 0; hit == 2 ? slider2 = 12;
+      hit == 11 ? slider7 = 0; hit == 12 ? slider8 = 0; hit == 13 ? slider9 = 0;
+      hit == 14 ? slider10 = 0; hit == 15 ? slider11 = 0; hit == 16 ? slider12 = 0;
+      slider_automate(slider1); slider_automate(slider2);
+      slider_automate(slider7); slider_automate(slider8); slider_automate(slider9);
+      slider_automate(slider10); slider_automate(slider11); slider_automate(slider12);
+      update(); hit = 0;
+    );
+    last_hit = hit; last_t = frame;
+    drag = hit; dy_0 = myy;
+    drag == 1 ? dv0 = slider1; drag == 2 ? dv0 = slider2;
+    drag >= 11 ? dv0 = NOF[drag - 11];
+  );
+);
+mdown && drag ? (
+  ddv = (dy_0 - myy) * fine;
+  drag == 1 ? ( slider1 = floor(clamp(dv0 + ddv * 30 / (ty1 - ty0), -10, 20) * 2 + 0.5) / 2; slider_automate(slider1); );
+  drag == 2 ? ( slider2 = floor(clamp(dv0 + ddv * 40 / (ty1 - ty0), 0, 40) * 2 + 0.5) / 2; slider_automate(slider2); );
+  drag >= 11 ? (
+    nv = floor(clamp(dv0 + ddv * (dbtop - dbbot) / ph, -20, 20) * 2 + 0.5) / 2;
+    drag == 11 ? ( slider7 = nv; slider_automate(slider7); ); drag == 12 ? ( slider8 = nv; slider_automate(slider8); );
+    drag == 13 ? ( slider9 = nv; slider_automate(slider9); ); drag == 14 ? ( slider10 = nv; slider_automate(slider10); );
+    drag == 15 ? ( slider11 = nv; slider_automate(slider11); ); drag == 16 ? ( slider12 = nv; slider_automate(slider12); );
+  );
+  update();
+);
+!mdown ? drag = 0;
+
+// ----- background -----
+setc(0.14, 0.15, 0.17, 1); R(0, 0, W, H);
+setc(0.10, 0.11, 0.12, 1); R(0, 0, W, 34);
+setc(0.86, 0.66, 0.30, 1); R(0, 34, W, 1);
+setc(0.10, 0.11, 0.12, 1); R(0, by, W, H - by); setc(0.36, 0.38, 0.40, 1); R(0, by, W, 1);
+gfx_setfont(3); setc(0.86, 0.66, 0.30, 1); mv(16, 8); gfx_drawstr("VOICE DE-NOISE");
+setc(0.88, 0.85, 0.78, 1); gfx_drawstr("  Δ");
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(222, 13);
+sprintf(#sub, "v1.4  ·  adaptive spectral de-noise  ·  64 bands  ·  stereo linked  ·  latency %.0f ms (compensated)", LAT / srate * 1000); gfx_drawstr(#sub);
+
+// ----- top row: Learn / Adaptive mode -----
+gfx_setfont(1);
+button(sx0, 50, 110, 24, mode == 1 ? "Stop learning" : "Learn", mode == 1, 1) ? (
+  slider5 = mode == 1 ? 2 : 1; slider_automate(slider5); update();
+);
+// checkbox
+setc(0.09, 0.10, 0.11, 1); R(sx0 + 126, 54, 16, 16); setc(0.36, 0.38, 0.40, 1); RO(sx0 + 126, 54, 16, 16);
+mode == 0 ? ( setc(0.86, 0.66, 0.30, 1); R(sx0 + 130, 58, 8, 8); );
+setc(0.88, 0.85, 0.78, 1); mv(sx0 + 150, 55); gfx_drawstr("Adaptive mode");
+click && inrect(sx0 + 122, 50, 140, 24) ? ( slider5 = mode == 0 ? 2 : 0; slider_automate(slider5); update(); );
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(sx0 + 290, 57);
+gfx_drawstr("Threshold: higher = removes more   ·   Reduction: maximum cut   ·   double-click = default");
+
+// ----- legend -----
+gfx_setfont(1);
+setc(0.88, 0.85, 0.78, 1); mv(sx0, 84); gfx_drawstr("Input"); setc(0.30, 0.34, 0.39, 1); R(sx0 + 40, 89, 24, 5);
+setc(0.88, 0.85, 0.78, 1); mv(sx0 + 84, 84); gfx_drawstr("Output"); setc(0.88, 0.85, 0.78, 1); R(sx0 + 132, 89, 24, 5);
+setc(0.88, 0.85, 0.78, 1); mv(sx0 + 176, 84); gfx_drawstr("Threshold"); setc(0.86, 0.66, 0.30, 1); R(sx0 + 240, 89, 24, 5);
+vpres > 0.5 ? setc(0.86, 0.66, 0.30, 1) : setc(0.20, 0.22, 0.24, 1); CI(sx1 - 92, 90, 5, 1);
+gfx_setfont(2); setc(0.52, 0.55, 0.58, 1); mv(sx1 - 82, 85); gfx_drawstr("VOICE DETECTED");
+
+// ----- spectrum -----
+setc(0.09, 0.10, 0.11, 1); R(sx0, sy0, sx1 - sx0, sy1 - sy0);
+gfx_setfont(2);
+fg = 50; loop(9,
+  setc(1, 1, 1, 0.08); L(fxp(fg), sy0, fxp(fg), sy1);
+  setc(0.52, 0.55, 0.58, 1);
+  fg >= 1000 ? sprintf(#lab, "%dk", fg / 1000) : sprintf(#lab, "%d", fg); msr(#lab); mv(fxp(fg) - mw / 2, sy1 + 6); gfx_drawstr(#lab);
+  fg = fg == 50 ? 100 : fg == 100 ? 200 : fg == 200 ? 500 : fg == 500 ? 1000 : fg == 1000 ? 2000 : fg == 2000 ? 5000 : fg == 5000 ? 10000 : 20000;
+);
+mv(sx0 + pw + 12, sy1 + 6); gfx_drawstr("Hz");
+yv = -30; loop(10, yy = dyp(yv); setc(1, 1, 1, 0.07); L(sx0, yy, sx0 + pw, yy);
+  setc(0.52, 0.55, 0.58, 1); sprintf(#lab, "%d", yv); msr(#lab); mv(sx1 - 6 - mw, yy - mh / 2); gfx_drawstr(#lab); yv -= 10;);
+mv(sx1 - 22, sy0 + 2); gfx_drawstr("dB");
+// smoothing of the display (fast rise, slow fall)
+b = 0;
+loop(NBND,
+  vi = 10 * log10(DIN[b] + TINY); vo = 10 * log10(DOU[b] + TINY); vn = 10 * log10(DNO[b] + TINY);
+  SIN[b] = max(vi, SIN[b] - 1.2); SOU[b] = max(vo, SOU[b] - 1.2); SNO[b] = SNO[b] < -139 ? vn : 0.7 * SNO[b] + 0.3 * vn;
+  b += 1;
+);
+// input (filled, opaque colour so adjacent triangles leave no seams)
+setc(0.20, 0.22, 0.25, 1);
+b = 0;
+loop(NBND - 1,
+  xa = fxp(max(40, FCB[b])); xb = fxp(min(20000, FCB[b + 1])); ya = dyp(SIN[b]); yb = dyp(SIN[b + 1]);
+  gfx_triangle(xa * sc, sy1 * sc, xa * sc, ya * sc, xb * sc, yb * sc, xb * sc, sy1 * sc);
+  b += 1;
+);
+// threshold (noise profile + threshold + nodes, gold) and output (cream)
+b = 0;
+loop(NBND - 1,
+  xa = fxp(max(40, FCB[b])); xb = fxp(min(20000, FCB[b + 1]));
+  setc(0.86, 0.66, 0.30, 1);
+  L(xa, dyp(SNO[b] + slider1 + node_off(FCB[b])), xb, dyp(SNO[b + 1] + slider1 + node_off(FCB[b + 1])));
+  setc(0.88, 0.85, 0.78, 1); L(xa, dyp(SOU[b]), xb, dyp(SOU[b + 1]));
+  b += 1;
+);
+// nodes
+gfx_setfont(2);
+j = 0;
+loop(6,
+  nx = fxp(NFQ[j]); ny = dyp(noise_at(NFQ[j]) + slider1 + NOF[j]);
+  setc(0.09, 0.10, 0.11, 1); CI(nx, ny, 10, 1);
+  drag == 11 + j ? setc(0.86, 0.66, 0.30, 1) : setc(0.62, 0.55, 0.40, 1); CI(nx, ny, 10, 0);
+  setc(0.88, 0.85, 0.78, 1); sprintf(#nn, "%d", j + 1); text_c(nx - 10, ny - 6, 20, #nn);
+  drag == 11 + j ? ( sprintf(#nv, "%+.1f dB", NOF[j]); mv(nx + 14, ny - 18); gfx_drawstr(#nv); );
+  j += 1;
+);
+setc(0.36, 0.38, 0.40, 1); RO(sx0, sy0, sx1 - sx0, sy1 - sy0);
+
+// ----- threshold / reduction sliders -----
+function vslider(x, label, v, vmin, vmax, active) local(y) (
+  gfx_setfont(1); setc(0.88, 0.85, 0.78, 1); text_c(x - 44, sy0 - 2, 88, label);
+  setc(0.09, 0.10, 0.11, 1); R(x - 3, ty0, 6, ty1 - ty0); setc(0.36, 0.38, 0.40, 1); RO(x - 3, ty0, 6, ty1 - ty0);
+  y = tpos(v, vmin, vmax);
+  setc(0.86, 0.66, 0.30, 1); R(x - 2, y, 4, ty1 - y);
+  setc(0.88, 0.85, 0.78, 1); CI(x, y, 9, 1);
+  active ? ( setc(0.86, 0.66, 0.30, 1); CI(x, y, 11, 0); );
+  setc(0.14, 0.15, 0.17, 1); CI(x, y, 2, 1);
+  setc(0.11, 0.12, 0.13, 1); R(x - 30, sy1 + 2, 60, 22); setc(0.36, 0.38, 0.40, 1); RO(x - 30, sy1 + 2, 60, 22);
+  setc(0.86, 0.66, 0.30, 1); sprintf(#sv, "%.1f", v); text_c(x - 30, sy1 + 6, 60, #sv);
+);
+vslider(tx, "Threshold", slider1, -10, 20, drag == 1);
+vslider(rdx, "Reduction", slider2, 0, 40, drag == 2);
+
+// ----- IN / OUT meters -----
+setc(0.10, 0.11, 0.12, 1); R(mx0, 46, 144, by - 58);
+function meter(x, pa, pb, label) local(da, db, la, lb, yv, yy) (
+  da = 20 * log10(max(pa, pb) + TINY);
+  gfx_setfont(1); setc(0.88, 0.85, 0.78, 1); da < -99 ? #mt = "-Inf" : sprintf(#mt, "%.1f", da); text_c(x - 10, 54, 44, #mt);
+  setc(0.09, 0.10, 0.11, 1); R(x, 76, 8, sy1 - 76); R(x + 11, 76, 8, sy1 - 76);
+  la = clamp((20 * log10(pa + TINY) + 60) / 60, 0, 1); lb = clamp((20 * log10(pb + TINY) + 60) / 60, 0, 1);
+  setc(0.45, 0.62, 0.80, 1); R(x, sy1 - (sy1 - 76) * la, 8, (sy1 - 76) * la); R(x + 11, sy1 - (sy1 - 76) * lb, 8, (sy1 - 76) * lb);
+  20 * log10(pa + TINY) > -1 ? ( setc(0.85, 0.30, 0.22, 1); R(x, 76, 8, 4); );
+  20 * log10(pb + TINY) > -1 ? ( setc(0.85, 0.30, 0.22, 1); R(x + 11, 76, 8, 4); );
+  gfx_setfont(2); setc(0.52, 0.55, 0.58, 1);
+  yv = 0; loop(7, yy = 76 + (sy1 - 76) * (-yv / 60); sprintf(#ml, "%d", yv); mv(x + 24, yy - 5); gfx_drawstr(#ml); yv -= 10;);
+  gfx_setfont(1); setc(0.88, 0.85, 0.78, 1); text_c(x - 10, sy1 + 6, 44, label);
+);
+meter(mx0 + 18, pi0, pi1, "IN");
+meter(mx0 + 84, pk0, pk1, "OUT");
+
+// ----- bottom bar : monitor + status -----
+gfx_setfont(1);
+button(sx0, by + 8, 96, 24, "Audio", listen == 0, 0) ? ( slider6 = 0; slider_automate(slider6); update(); );
+button(sx0 + 102, by + 8, 96, 24, "Difference", listen == 1, 1) ? ( slider6 = (listen == 1 ? 0 : 1); slider_automate(slider6); update(); );
+mode == 0 ? (
+  ST[2] * hop_s >= WARM && ST[3] > 0 ? #st = "Adaptive: follows the noise in the pauses, no setup needed"
+                                     : #st = "Adaptive: estimating the noise (high band under the voice until the first pause)";
+);
+mode == 1 ? sprintf(#st, "Learning...  %.1f s  —  play a passage with noise only, then Stop learning", ST[7] * hop_s);
+mode == 2 ? ( ST[8] ? #st = "Learned noise profile in use (saved with the project)" : #st = "No profile learned yet: click Learn on a noise-only passage"; );
+setc(0.88, 0.85, 0.78, 1); mv(sx0 + 220, by + 13); gfx_drawstr(#st);
+listen ? ( setc(0.85, 0.30, 0.22, 1); R(0, H - 4, W, 4); );
+
+last_down = mdown;
