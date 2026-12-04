@@ -119,10 +119,10 @@ end
 local CLEAN_FX_FILTER  = "JS: sstillwell/hpflpf"                       -- RBJ Highpass/Lowpass (livre avec REAPER)
 local CLEAN_FX_DENOISE = "JS: Voice De-noise Delta/voice_denoise.jsfx"
 -- Voix IA (05/11) : choisie juste apres le mode (Fluctuating / Chaotic).
--- Preremplit le decoupage (humain = reglages d'origine ; IA = fin du Dub 0,1 s)
+-- Preremplit le decoupage (30/11 : memes reglages pour l'IA et l'humain ; avant, IA = fin du Dub 0,1 s)
 -- et declenche l'acceleration calculee dans le prep (prepare_dub_audio).
 local AI_VOICE = false
-local HUMAN_DUB_TRAIL, AI_DUB_TRAIL, DEFAULT_MIN_SILENCE = 0.200, 0.100, 0.149
+local HUMAN_DUB_TRAIL, AI_DUB_TRAIL, DEFAULT_MIN_SILENCE = 0.200, 0.200, 0.149   -- 30/11 : IA = humain (avant 0,1 s)
 
 -- Chronos : récap regroupé en fin de console (==== TIMINGS ====)
 local _TIMERS = {}
@@ -1667,7 +1667,7 @@ local function prepare_dub_audio(summary)
   if #dub == 0 then return end
   if AI_VOICE then ai_align_start(dub, collect_items(dlg_tr), summary) end
   -- 30/11  : plus d'acceleration de la voix IA (ni rendu WAV accelere), meme si le Dub est plus long
-  -- que l'anglais ; restent le debut recale sur l'anglais et la marge de fin 0,1 s. ai_rate() garde pour memoire.
+  -- que l'anglais ; reste le debut recale sur l'anglais (marge de fin = humain depuis le 30/11). ai_rate() garde pour memoire.
   local rate = nil
   if AI_VOICE then summary[#summary + 1] = "Voix IA : pas d'accélération (désactivée le 30/11), début recalé sur l'anglais" end
   local to_glue = {}
@@ -2413,7 +2413,7 @@ local function run_pipeline()
       -- r == 6 (Yes = Reuse) -> keep the cache as-is
     end
   end
-  if AI_VOICE then log("\n[AI VOICE] no speed-up (since 30/11) + Dub trailing pad " .. SPLIT_DUB_TRAIL .. " s") end
+  if AI_VOICE then log("\n[AI VOICE] no speed-up, same split settings as a human voice (since 30/11)") end
 
   -- ── PREP (normalize -20 LUFS + "Dialogue -20" + split silence) ──
   if PREP_ENABLED then

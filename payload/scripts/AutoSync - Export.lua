@@ -494,6 +494,111 @@ local function write_fcpxml(path, name, out_wav, t_end, ffmpeg)
     W, H, den == 1 and tostring(num) or string.format("%.3f", num / den), #vits, n_sub, n_tit)
 end
 
+-- Timeline DaVinci (30/11/2026) : description JSON lue par le moteur (--mode drt), a la place du FCPXML.
+-- Temps en IMAGES depuis le debut du projet (le moteur ajoute 01:00:00:00). Le style de la piste de
+-- sous-titres (fenetre Option+T) passe en unites Resolve : taille Resolve = taille Option+T (px pour 1080) x DRT_SIZE_K
+-- (ecrite x2 dans le .drt par le moteur), position (x, 1 - y + taille) : DaVinci compte Y depuis le bas et place
+-- la ligne du bas plus bas que REAPER (capture 30/11 : environ une hauteur de ligne). A ETALONNER (serie de tests) :
+-- 30/11 : Open Sans 43 dans REAPER = 35 dans DaVinci -> 35/43 ; l'etalonnage MoM du 04/11 donnait 30/43.
+-- Les valeurs REAPER brutes sont aussi ecrites dans le JSON ("reaper") pour recalculer sans refaire l'export.
+local DRT_SIZE_K = 35 / 43
+local function jstr(s)
+  s = tostring(s or ""):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", ""):gsub("\n", "\\n"):gsub("\t", "\\t")
+  return '"' .. (s:gsub("[%z\1-\31]", "")) .. '"'
+end
+local DRT_FACES = { Regular = { 50, "Regular" }, Italic = { 50, "Italic" }, Light = { 25, "Light" },
+  Medium = { 57, "Medium" }, Semibold = { 63, "SemiBold" }, ["Semibold Italic"] = { 63, "SemiBold Italic" },
+  Bold = { 75, "Bold" }, ["Bold Italic"] = { 75, "Bold Italic" }, Extrabold = { 81, "ExtraBold" }, Black = { 87, "Black" } }
+
+local function drt_sub_style()
+  local tr = SL.find_track(0)
+  if not tr then return nil end
+  local style = SL.load_style((DIR:gsub("[/\\]$", "")))
+  local fx = style and style.find_fx and style.find_fx(tr) or -1
+  if not fx or fx < 0 then return nil end
+  local P = function(i) return r.TrackFX_GetParam(tr, fx, i) end
+  local size, ypos, xpos = P(0), P(1), P(2)
+  local layout, rgb = math.floor(P(5) + 0.5), math.floor(P(6) + 0.5)
+  local _, chunk = r.GetTrackStateChunk(tr, "", false)
+  local family = (chunk:match("|// family: ([^\r\n]*)") or "Open Sans"):match("^%s*(.-)%s*$")
+  local face = (chunk:match("|// face: ([^\r\n]*)") or "Bold"):match("^%s*(.-)%s*$")
+  local fw = DRT_FACES[face] or DRT_FACES.Bold
+  return string.format('{"font": %s, "weight": %d, "face": %s, "size": %d, "color": [%d, %d, %d], "caps": %s, ' ..
+    '"pos": [%.6f, %.6f], "background": %s, "shadow": %s, "reaper": {"size": %.6f, "xpos": %.6f, "ypos": %.6f, "face": %s}}',
+    jstr(family), fw[1], jstr(fw[2]), math.floor(size * 1080 * DRT_SIZE_K + 0.5), (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255,
+    tostring((layout // 4) % 4 == 1), xpos, 1 - ypos + size, tostring(P(14) > 0.5), tostring(P(13) > -0.5),
+    size, xpos, ypos, jstr(face))
+end
+
+local function write_drt_json(path, name, out_wav, t_end, ffmpeg)
+  local vits = track_items("video plan")
+  if #vits == 0 then vits = track_items("video") end
+  if #vits == 0 then return false, "no item on the \"Video\" track" end
+  local fps = SL.video_fps(0, ffmpeg) or 25
+  local num, den = rate_of(fps)
+  local function F(sec) return math.floor(sec * num / den + 0.5) end   -- secondes -> images
+  local W, H = 1920, 1080
+  local first = r.GetActiveTake(vits[1])
+  local vfile = first and r.GetMediaSourceFileName(r.GetMediaItemTake_Source(first), "") or ""
+  do
+    local probe = PLAT.ffprobe_for(ffmpeg)
+    local o = capture(string.format('"%s" -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "%s"', probe, vfile))
+    local w, h = o:match("(%d+),(%d+)")
+    if w then W, H = tonumber(w), tonumber(h) end
+  end
+  -- plans de la video de montage, tries ; un plan qui chevauche le precedent est raccourci (comme le FCPXML)
+  local segs = {}
+  for _, it in ipairs(vits) do
+    local tk = r.GetActiveTake(it)
+    local src = tk and r.GetMediaItemTake_Source(tk)
+    if src then
+      segs[#segs + 1] = { pos = r.GetMediaItemInfo_Value(it, "D_POSITION"), len = r.GetMediaItemInfo_Value(it, "D_LENGTH"),
+                          start = r.GetMediaItemTakeInfo_Value(tk, "D_STARTOFFS"), file = r.GetMediaSourceFileName(src, ""),
+                          total = r.GetMediaSourceLength(src) }
+    end
+  end
+  table.sort(segs, function(a, b) return a.pos < b.pos end)
+  local clips, cur = {}, 0
+  for _, sg in ipairs(segs) do
+    local p0 = math.max(sg.pos, cur)
+    if sg.pos + sg.len > p0 + 0.0005 then
+      clips[#clips + 1] = string.format('{"path": %s, "start": %d, "dur": %d, "src": %d, "total": %d}',
+        jstr(sg.file), F(p0), F(sg.pos + sg.len - p0), F(sg.start + (p0 - sg.pos)), F(sg.total))
+    end
+    cur = math.max(cur, sg.pos + sg.len)
+  end
+  -- titres (pistes "Titles...")
+  local titles = {}
+  for _, tr in ipairs(titles_tracks()) do
+    for k = 0, r.CountTrackMediaItems(tr) - 1 do
+      local it = r.GetTrackMediaItem(tr, k)
+      if r.GetMediaItemInfo_Value(it, "B_MUTE") < 0.5 then
+        local _, txt = r.GetSetMediaItemInfo_String(it, "P_NOTES", "", false)
+        txt = (txt or ""):gsub("\r", "")
+        if txt:match("%S") then
+          titles[#titles + 1] = string.format('{"text": %s, "start": %d, "dur": %d}', jstr(txt),
+            F(r.GetMediaItemInfo_Value(it, "D_POSITION")), F(r.GetMediaItemInfo_Value(it, "D_LENGTH")))
+        end
+      end
+    end
+  end
+  local ok_ss, ss = pcall(drt_sub_style)
+  local x = {}
+  x[#x + 1] = "{"
+  x[#x + 1] = string.format('  "name": %s, "fps_num": %d, "fps_den": %d, "w": %d, "h": %d,', jstr(name), num, den, W, H)
+  x[#x + 1] = '  "clips": [\n    ' .. table.concat(clips, ",\n    ") .. "\n  ],"
+  x[#x + 1] = string.format('  "audio": {"path": %s, "start": 0, "dur": %d, "total": %d},', jstr(out_wav), F(t_end), F(t_end))
+  x[#x + 1] = '  "titles": [\n    ' .. table.concat(titles, ",\n    ") .. "\n  ],"
+  x[#x + 1] = '  "sub_style": ' .. ((ok_ss and ss) or "null")
+  x[#x + 1] = "}"
+  local f = io.open(path, "wb")
+  if not f then return false, "cannot write " .. path end
+  f:write(table.concat(x, "\n") .. "\n"); f:close()
+  return true, string.format("%dx%d, %s fps, %d video item(s), mix, %d title(s), %s",
+    W, H, den == 1 and tostring(num) or string.format("%.3f", num / den), #clips, #titles,
+    (ok_ss and ss) and "subtitle style from Option+T" or "template subtitle style")
+end
+
 local function export()
   local P = project()
   local rep = {}
@@ -626,8 +731,8 @@ local function export()
     end
   end
   if st.tl then
-    -- Timeline DaVinci .drt (29/11/2026) : Export.lua decrit la timeline (meme description que l'ancien
-    -- FCPXML, fichier de travail dans <projet>/AutoSync/drt/), le moteur fabrique le .drt (zstd, gabarit Resolve).
+    -- Timeline DaVinci .drt : Export.lua decrit la timeline en JSON (<projet>/AutoSync/drt/<nom>.json, 30/11),
+    -- le moteur fabrique le .drt (zstd, gabarit Resolve mis au format de la video).
     local drt = base .. ".drt"
     local eng = PLAT.find_engine({ (DIR:gsub("[/\\]$", "")) })
     if not exists(wav) then add(false, "DaVinci timeline: the WAV mix was not rendered, timeline not written")
@@ -635,10 +740,8 @@ local function export()
     else
       local wdir = P.dir .. sep() .. "AutoSync" .. sep() .. "drt"
       r.RecursiveCreateDirectory(wdir, 0)
-      local fx = wdir .. sep() .. name .. ".fcpxml"
-      local keep = st.tl_subs; st.tl_subs = false          -- sous-titres : vraie piste de sous-titres du .drt
-      local ok, m = write_fcpxml(fx, name, wav, t_end, ffmpeg)
-      st.tl_subs = keep
+      local fx = wdir .. sep() .. name .. ".json"         -- description de la timeline (plus de FCPXML, 30/11)
+      local ok, m = write_drt_json(fx, name, wav, t_end, ffmpeg)
       if not ok then add(false, "DaVinci timeline: " .. tostring(m))
       else
         os.remove(drt)
