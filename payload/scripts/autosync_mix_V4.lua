@@ -59,6 +59,17 @@ M.PEAK_NAME = "Dub peak compressor"
 M.PEAK_GR = 3.0             -- reduction en pointe visee, jamais au-dessus (2-3 dB)
 M.PEAK_TOL = 1.0
 M.PEAK_SET = { Ratio = 4.0, Attack = 3.0, Release = 80.0, Knee = 6.0, ["RMS size"] = 0.0 }   -- ms / dB
+-- 07/12 : nouvelle chaine du Dub (script "Dub compressors A+B") : deux ReaComp en serie, sans make-up.
+--   A (pointes) : fixe, jamais regle, seulement mesure (rapport) ;
+--   B (nivellement) : SEUL reglage, reduction MOYENNE visee 2,5 dB (2-3) pendant la parole.
+-- La parole est reperee au niveau de la piste Dub (trames a moins de SPEECH_GATE_DB sous le 95e centile),
+-- pas a la reduction du compresseur (avec un B doux, la moyenne aurait ete faussee vers le haut).
+-- Seuil de B borne -26 / -16 dB : en butee = voix atypique, a ecouter. Les anciens projets (Compresor +
+-- Dub peak compressor) gardent l'ancienne regle.
+M.COMP_A_NAME, M.COMP_B_NAME = "Comp A - Peaks", "Comp B - Leveling"
+M.B_GR, M.B_TOL = 2.5, 0.5
+M.B_THR_MIN, M.B_THR_MAX = -26.0, -16.0
+M.SPEECH_GATE_DB = 20.0
 -- 23/11 : gain du limiteur FIXE (modele), le mix mesure et alerte seulement (voir limiter_level).
 -- Ancienne regle, Limiteur du Dub (22/11) : son Gain etait regle pour que la piste Dub sorte a -15 LUFS-I (rendu mesure,
 -- 3 passes au plus) ; le fader du Dub n'est jamais touche. Le niveau ne varie plus d'un episode a l'autre
@@ -202,9 +213,19 @@ end
 
 -- Reduction de gain moyenne ("mean") ou en pointe ("peak", 99e centile), mesuree
 -- pendant que le doubleur parle (mix.live_metrics). samples = { {[piste] = dB}, ... }.
-function M.live_metrics(samples, dub, kinds)
+function M.live_metrics(samples, dub, kinds, gate_db)
   local rows = {}
-  for _, s in ipairs(samples) do if math.abs(s[dub] or 0) > M.SPEAKING_GR then rows[#rows + 1] = s end end
+  if gate_db then
+    -- 07/12 (chaine A+B) : parole = niveau de la piste Dub a moins de gate_db sous son 95e centile
+    local lv = {}
+    for _, s in ipairs(samples) do if s.__lvl then lv[#lv + 1] = s.__lvl end end
+    if #lv > 0 then
+      local thr = M.percentile(lv, 95) - gate_db
+      for _, s in ipairs(samples) do if s.__lvl and s.__lvl >= thr then rows[#rows + 1] = s end end
+    end
+  else
+    for _, s in ipairs(samples) do if math.abs(s[dub] or 0) > M.SPEAKING_GR then rows[#rows + 1] = s end end
+  end
   if #rows == 0 then rows = samples end
   local out = {}
   for track, kind in pairs(kinds) do
@@ -469,6 +490,30 @@ end
 local function marker(pos, note) r.AddProjectMarker2(0, false, pos, 0, "QA: " .. note, -1, 0) end
 
 -- ── rendu des stems (repris de reaper-mcp render_stems.lua / render_util.lua) ──
+-- Minutage du mix (05/12) : duree de chaque etape, nombre et duree des rendus et des lancements du moteur.
+local TM = { t0 = 0, mark = 0, render_s = 0, render_n = 0, engine_s = 0, engine_n = 0, steps = {} }
+local function tm_reset()
+  local now = reaper.time_precise()
+  TM = { t0 = now, mark = now, render_s = 0, render_n = 0, engine_s = 0, engine_n = 0, steps = {} }
+end
+local function tm_step(name)
+  local now = reaper.time_precise()
+  TM.steps[#TM.steps + 1] = string.format("%s %.0f s", name, now - TM.mark)
+  TM.mark = now
+end
+local function tm_line()
+  return string.format("Timing: %s ; total %.0f s ; %d render(s) %.0f s, %d engine run(s) %.0f s",
+    table.concat(TM.steps, ", "), reaper.time_precise() - TM.t0, TM.render_n, TM.render_s, TM.engine_n, TM.engine_s)
+end
+
+-- KEPT (05/12) : stems Dub + Dialogue + Music du dernier rendu d'analyse qui les a demandes ; repris par le
+-- rapport QA quand ils montrent l'etat final (KEPT.final), au lieu d'un nouveau rendu.
+local KEPT = nil
+local function drop_kept()
+  if KEPT then for _, f in pairs(KEPT.files) do os.remove(f) end end
+  KEPT = nil
+end
+
 local RENDER_MOST_RECENT = 42230   -- File: Render project, using the most recent render settings, auto-close
 local SET_ALL_MEDIA_ONLINE = 40101
 local RENDER_NUM = { "RENDER_SETTINGS", "RENDER_BOUNDSFLAG", "RENDER_CHANNELS", "RENDER_SRATE",
@@ -491,6 +536,7 @@ end
 -- Rend les pistes (WAV, post-fader) dans dir ; renvoie { [nom de piste] = chemin } ou nil, erreur.
 -- Reglages de rendu et selection de pistes de l'utilisateur restaures dans tous les cas.
 local function render_stems(tracks, dir, prefix, srate, master)
+  local t_render = r.time_precise()
   local saved = { num = {}, str = {} }
   for _, k in ipairs(RENDER_NUM) do saved.num[k] = r.GetSetProjectInfo(0, k, 0, false) end
   for _, k in ipairs(RENDER_STR) do saved.str[k] = select(2, r.GetSetProjectInfo_String(0, k, "", false)) end
@@ -502,13 +548,13 @@ local function render_stems(tracks, dir, prefix, srate, master)
     local want = {}
     for _, t in ipairs(tracks) do want[t] = true end
     for _, x in ipairs(sel) do r.SetTrackSelected(x[1], want[x[1]] == true) end
-    local num = { RENDER_SETTINGS = master and 0 or 3, RENDER_BOUNDSFLAG = 1, RENDER_ADDTOPROJ = 0, RENDER_NORMALIZE = 0,
+    local num = { RENDER_SETTINGS = (master == "both") and 1 or (master and 0 or 3), RENDER_BOUNDSFLAG = 1, RENDER_ADDTOPROJ = 0, RENDER_NORMALIZE = 0,
                   RENDER_TAILFLAG = 0, RENDER_SRATE = srate or 0, RENDER_CHANNELS = 2, RENDER_DITHER = 16 }
     for k, v in pairs(num) do r.GetSetProjectInfo(0, k, v, true) end   -- 3 = pistes selectionnees en stems
     r.GetSetProjectInfo_String(0, "RENDER_FORMAT", "evaw", true)
     r.GetSetProjectInfo_String(0, "RENDER_FORMAT2", "", true)
     r.GetSetProjectInfo_String(0, "RENDER_FILE", dir, true)
-    r.GetSetProjectInfo_String(0, "RENDER_PATTERN", master and (prefix .. "_master") or (prefix .. "_$track"), true)
+    r.GetSetProjectInfo_String(0, "RENDER_PATTERN", (master and master ~= "both") and (prefix .. "_master") or (prefix .. "_$track"), true)
     -- REAPER en arriere-plan : audio ferme ou medias hors ligne -> rendu silencieux
     if r.Audio_IsRunning() == 0 then r.Audio_Init() end
     if r.Audio_IsRunning() == 0 then error("REAPER's audio engine does not start: render cancelled") end
@@ -520,6 +566,7 @@ local function render_stems(tracks, dir, prefix, srate, master)
   for k, v in pairs(saved.num) do r.GetSetProjectInfo(0, k, v, true) end
   for k, v in pairs(saved.str) do r.GetSetProjectInfo_String(0, k, v, true) end
   for _, x in ipairs(sel) do r.SetTrackSelected(x[1], x[2]) end
+  TM.render_n = TM.render_n + 1; TM.render_s = TM.render_s + (r.time_precise() - t_render)
   if not ok then return nil, err end
   local files = {}
   for _, f in ipairs(list_prefixed(dir, prefix)) do
@@ -566,7 +613,11 @@ local function qa_report(adir, dub_tr, res, steps, mix_lines)
   local qdir = adir .. "qa"
   r.RecursiveCreateDirectory(qdir, 0)
   local prefix = "qa-" .. os.date("%H%M%S")
-  local files, err = render_stems(tracks, qdir, prefix)
+  local files, err
+  local have = KEPT and KEPT.final
+  if have then for _, t in ipairs(tracks) do if not KEPT.files[names[t]] then have = false end end end
+  if have then files = KEPT.files; KEPT = nil                -- rendu de la derniere analyse du de-ess (05/12)
+  else drop_kept(); files, err = render_stems(tracks, qdir, prefix) end
 
   local L = {}
   local function add(x) L[#L + 1] = x end
@@ -779,8 +830,10 @@ local function write_sib_summary(qdir)
 end
 
 -- Rendu du Dub (48 kHz) + analyse par le moteur. Renvoie la table des items analyses (memes indices).
-local function analyse(dub_tr, qdir, stage, items)
-  local files, err = render_stems({ dub_tr }, qdir, "sib-" .. stage .. "-" .. os.date("%H%M%S"), 48000)
+local function analyse(dub_tr, qdir, stage, items, keep)
+  local tracks = { dub_tr }
+  for _, t in ipairs(keep or {}) do tracks[#tracks + 1] = t end
+  local files, err = render_stems(tracks, qdir, "sib-" .. stage .. "-" .. os.date("%H%M%S"), 48000)
   if not files then error("render: " .. tostring(err)) end
   local _, dub_name = r.GetTrackName(dub_tr)
   local stem = files[dub_name]
@@ -795,9 +848,12 @@ local function analyse(dub_tr, qdir, stage, items)
   local fc = io.open(base .. "-config.json", "wb"); fc:write(to_json(cfg)); fc:close()
   local eng = engine_cmd()
   if not eng then os.remove(stem); error("Samahita engine not found") end
+  local t_eng = r.time_precise()
   local log = run_wait(string.format('%s --mode sibilance --sib-stem "%s" --sib-items "%s" --sib-config "%s" --sib-out "%s"',
     eng, stem, base .. "-items.json", base .. "-config.json", base .. "-out.json"))
-  os.remove(stem)
+  TM.engine_n = TM.engine_n + 1; TM.engine_s = TM.engine_s + (r.time_precise() - t_eng)
+  if keep then drop_kept(); KEPT = { files = files, final = false }
+  else for _, f in pairs(files) do os.remove(f) end end
   local lib = dofile(script_dir() .. sep() .. "autosync_subtitles_lib.lua")
   local out = lib.read_json(base .. "-out.json")
   for _, x in ipairs({ "-items.json", "-config.json" }) do os.remove(base .. x) end
@@ -809,77 +865,109 @@ local function analyse(dub_tr, qdir, stage, items)
   return out
 end
 
+-- Analyse reprise (05/12) : quand une passe n'a rien change, le son et les items sont ceux de l'etape suivante.
+local function same_items(a, b)
+  if not a or not b or #a ~= #b then return false end
+  for i = 1, #a do
+    if math.abs(a[i].position - b[i].position) > 1e-6 or math.abs(a[i]["end"] - b[i]["end"]) > 1e-6 then return false end
+  end
+  return true
+end
+local function reuse(qdir, from, to, out)
+  SIB[to] = out
+  local fi = io.open(qdir .. sep() .. "sibilance_" .. from .. ".json", "rb")
+  if fi then
+    local data = fi:read("*a"); fi:close()
+    local fo = io.open(qdir .. sep() .. "sibilance_" .. to .. ".json", "wb")
+    if fo then fo:write(data); fo:close() end
+  end
+  return out
+end
+
+-- 07/12 : relance du mix : De-esser Delta de prise d'un mix precedent retires et coupes recollees.
+-- Appele AVANT la mesure des compresseurs (avant : au debut du de-ess, les compresseurs etaient
+-- donc mesures avec les anciens De-esser encore en place), puis encore au de-ess (ne trouve plus rien).
+local function deess_reset(dub_tr)
+  local D = M.DEESS
+  local lines = {}
+  -- 0. relance : les De-esser Delta de prise (parties d'items) d'un mix precedent sont retires, tout est
+  --    redecide (22/11). Le De-esser de la PISTE n'est pas touche (c'est un FX de piste).
+  local removed = 0
+  for _, it in ipairs(track_items(dub_tr)) do
+    for t = 0, r.CountTakes(it.id) - 1 do
+      local tk = r.GetTake(it.id, t)
+      if tk then
+        for i = r.TakeFX_GetCount(tk) - 1, 0, -1 do
+          local _, n = r.TakeFX_GetFXName(tk, i, "")
+          if n:find(D.fx_match, 1, true) then r.TakeFX_Delete(tk, i); removed = removed + 1 end
+        end
+      end
+    end
+  end
+  if removed > 0 then lines[#lines + 1] = string.format("De-ess: %d De-esser(s) from a previous mix removed, all decided again", removed) end
+  -- coupes d'un de-ess precedent recollees (22/11) : deux items voisins du meme fichier, meme vitesse,
+  -- meme gain, bout a bout dans le fichier source (meme ecart position / source) et qui se touchent ou se
+  -- chevauchent -> un seul item. Les parties deplacees ou accelerees par R8 ne sont jamais recollees.
+  local healed = 0
+  local its = track_items(dub_tr)
+  table.sort(its, function(a, b) return a.position < b.position end)
+  local function info(it)
+    local tk = r.GetActiveTake(it); if not tk then return nil end
+    local src = r.GetMediaItemTake_Source(tk)
+    return { tk = tk, file = src and r.GetMediaSourceFileName(src, "") or "",
+             rate = r.GetMediaItemTakeInfo_Value(tk, "D_PLAYRATE"), so = r.GetMediaItemTakeInfo_Value(tk, "D_STARTOFFS"),
+             tvol = r.GetMediaItemTakeInfo_Value(tk, "D_VOL"), ivol = r.GetMediaItemInfo_Value(it, "D_VOL"),
+             pos = r.GetMediaItemInfo_Value(it, "D_POSITION"), len = r.GetMediaItemInfo_Value(it, "D_LENGTH") }
+  end
+  local function same(A, B)
+    return A and B and A.file ~= "" and A.file == B.file and math.abs(A.rate - B.rate) < 1e-6
+      and math.abs(A.tvol - B.tvol) < 1e-4 and math.abs(A.ivol - B.ivol) < 1e-4
+      and math.abs((A.pos - A.so / A.rate) - (B.pos - B.so / B.rate)) < 0.001
+  end
+  local again = true
+  while again do                                    -- les morceaux d'une partie peuvent etre intercales
+    again = false
+    for i = 1, #its do
+      local A = info(its[i].id)
+      for j = 1, #its do
+        if i ~= j then
+          local B = info(its[j].id)
+          if same(A, B) and B.pos >= A.pos - 1e-6 and B.pos <= A.pos + A.len + 0.001 then
+            local a, b2 = its[i].id, its[j].id
+            if B.pos + B.len > A.pos + A.len then
+              r.SetMediaItemInfo_Value(a, "D_LENGTH", B.pos + B.len - A.pos)
+              for _, key in ipairs({ "D_FADEOUTLEN", "D_FADEOUTLEN_AUTO", "C_FADEOUTSHAPE", "D_FADEOUTDIR" }) do
+                r.SetMediaItemInfo_Value(a, key, r.GetMediaItemInfo_Value(b2, key))
+              end
+            end
+            r.DeleteTrackMediaItem(dub_tr, b2)
+            table.remove(its, j)
+            healed = healed + 1
+            again = true
+            break
+          end
+        end
+      end
+      if again then break end
+    end
+  end
+  if healed > 0 then lines[#lines + 1] = string.format("De-ess: %d cut(s) from a previous de-ess healed (pieces glued back)", healed) end
+  return lines
+end
 -- Etape 8 complete (synchrone), dans un seul bloc d'annulation. Renvoie des lignes de rapport.
 local function run_deess(dub_tr, qdir)
   local D = M.DEESS
   local lines = {}
   SIB = {}
   local placed, isolated, set_items, capped, skipped = 0, 0, 0, 0, 0
+  local qa_keep = {}                                   -- pistes du rapport QA, rendues avec la derniere analyse
+  for _, nm in ipairs({ "Dialogue", "Music" }) do local t = find_track(nm); if t then qa_keep[#qa_keep + 1] = t end end
+  local reused = 0
+  KEPT = nil
   r.Undo_BeginBlock(); r.PreventUIRefresh(1)
   local ok, err = pcall(function()
-    -- 0. relance : les De-esser Delta de prise (parties d'items) d'un mix precedent sont retires, tout est
-    --    redecide (22/11). Le De-esser de la PISTE n'est pas touche (c'est un FX de piste).
-    local removed = 0
-    for _, it in ipairs(track_items(dub_tr)) do
-      for t = 0, r.CountTakes(it.id) - 1 do
-        local tk = r.GetTake(it.id, t)
-        if tk then
-          for i = r.TakeFX_GetCount(tk) - 1, 0, -1 do
-            local _, n = r.TakeFX_GetFXName(tk, i, "")
-            if n:find(D.fx_match, 1, true) then r.TakeFX_Delete(tk, i); removed = removed + 1 end
-          end
-        end
-      end
-    end
-    if removed > 0 then lines[#lines + 1] = string.format("De-ess: %d De-esser(s) from a previous mix removed, all decided again", removed) end
+    for _, l in ipairs(deess_reset(dub_tr)) do lines[#lines + 1] = l end
     lines[#lines + 1] = "De-ess: tight cuts at the lowest point within 150 ms of each \"s\" / \"ch\", 20 ms crossfades"
-    -- coupes d'un de-ess precedent recollees (22/11) : deux items voisins du meme fichier, meme vitesse,
-    -- meme gain, bout a bout dans le fichier source (meme ecart position / source) et qui se touchent ou se
-    -- chevauchent -> un seul item. Les parties deplacees ou accelerees par R8 ne sont jamais recollees.
-    local healed = 0
-    local its = track_items(dub_tr)
-    table.sort(its, function(a, b) return a.position < b.position end)
-    local function info(it)
-      local tk = r.GetActiveTake(it); if not tk then return nil end
-      local src = r.GetMediaItemTake_Source(tk)
-      return { tk = tk, file = src and r.GetMediaSourceFileName(src, "") or "",
-               rate = r.GetMediaItemTakeInfo_Value(tk, "D_PLAYRATE"), so = r.GetMediaItemTakeInfo_Value(tk, "D_STARTOFFS"),
-               tvol = r.GetMediaItemTakeInfo_Value(tk, "D_VOL"), ivol = r.GetMediaItemInfo_Value(it, "D_VOL"),
-               pos = r.GetMediaItemInfo_Value(it, "D_POSITION"), len = r.GetMediaItemInfo_Value(it, "D_LENGTH") }
-    end
-    local function same(A, B)
-      return A and B and A.file ~= "" and A.file == B.file and math.abs(A.rate - B.rate) < 1e-6
-        and math.abs(A.tvol - B.tvol) < 1e-4 and math.abs(A.ivol - B.ivol) < 1e-4
-        and math.abs((A.pos - A.so / A.rate) - (B.pos - B.so / B.rate)) < 0.001
-    end
-    local again = true
-    while again do                                    -- les morceaux d'une partie peuvent etre intercales
-      again = false
-      for i = 1, #its do
-        local A = info(its[i].id)
-        for j = 1, #its do
-          if i ~= j then
-            local B = info(its[j].id)
-            if same(A, B) and B.pos >= A.pos - 1e-6 and B.pos <= A.pos + A.len + 0.001 then
-              local a, b2 = its[i].id, its[j].id
-              if B.pos + B.len > A.pos + A.len then
-                r.SetMediaItemInfo_Value(a, "D_LENGTH", B.pos + B.len - A.pos)
-                for _, key in ipairs({ "D_FADEOUTLEN", "D_FADEOUTLEN_AUTO", "C_FADEOUTSHAPE", "D_FADEOUTDIR" }) do
-                  r.SetMediaItemInfo_Value(a, key, r.GetMediaItemInfo_Value(b2, key))
-                end
-              end
-              r.DeleteTrackMediaItem(dub_tr, b2)
-              table.remove(its, j)
-              healed = healed + 1
-              again = true
-              break
-            end
-          end
-        end
-        if again then break end
-      end
-    end
-    if healed > 0 then lines[#lines + 1] = string.format("De-ess: %d cut(s) from a previous de-ess healed (pieces glued back)", healed) end
     -- 1. pose sur les parties sifflantes des items sans De-esser Delta
     local todo = {}
     for _, it in ipairs(track_items(dub_tr)) do
@@ -922,18 +1010,36 @@ local function run_deess(dub_tr, qdir)
         end
       end
     end
-    -- 3. plafond : aucune sifflante au-dessus de cap_db face aux voyelles
-    for _ = 1, D.cap_passes do
+    -- 3. plafond COMMUN "s" + "ch" (05/12 : une seule analyse par passe au lieu de passes "cap" puis
+    --    "chcap") ; chaque analyse mesure deja les "s" (4-10 kHz) et les "ch" (2-4,5 kHz). Dans une passe :
+    --    a) "s" encore au-dessus de cap_db : De-esser pose ou seuil -1 dB (jamais sur une partie qui a un "ch") ;
+    --    b) 1re passe : De-esser "ch" a 2,8 kHz (renomme "De-ess ch") sur les parties "ch" a partir de -3 dB face
+    --       aux voyelles ; un "ch" l'emporte sur un "s" (un seul De-esser par son 22/11) ;
+    --       passes suivantes : "ch" encore au-dessus de cap_db -> seuil -1 dB, jamais sous ch_floor_db, 2 fois au plus.
+    --    On s'arrete des qu'une passe ne change rien (son et items identiques : repris pour le controle).
+    local function ch_fx(it)
+      local tk = r.GetActiveTake(it); if not tk then return nil end
+      for i = 0, r.TakeFX_GetCount(tk) - 1 do
+        local _, rn = r.TakeFX_GetNamedConfigParm(tk, i, "renamed_name")
+        if rn == D.ch_name then return tk, i end
+      end
+    end
+    local cap_last, cap_items
+    local ch_placed, ch_rounds = false, 0
+    local ch_done, ch_weak, ch_only, ch_capped = 0, 0, 0, 0
+    for pass = 1, D.cap_passes do
       local its = track_items(dub_tr)
-      local rc = analyse(dub_tr, qdir, "cap", its)
+      local rc = analyse(dub_tr, qdir, "cap", its, qa_keep)
+      if pass == 1 then reuse(qdir, "cap", "ch", rc) end              -- "ch" avant leur De-esser (sibilance.txt)
       local changed = false
+      -- a) "s"
       for i, it in ipairs(its) do
         local zs = rc.items[i].zones
         local best
         for _, z in ipairs(zs) do
           if not best or z[3] > best[3] or (z[3] == best[3] and z[1] > best[1]) then best = z end
         end
-        if best and best[3] > D.cap_db then
+        if best and best[3] > D.cap_db and not ch_fx(it.id) then
           if not take_delta(it.id) then
             local lo, hi = it.position, it["end"]
             for _, q in ipairs(rc.items[i].parts) do
@@ -950,78 +1056,64 @@ local function run_deess(dub_tr, qdir)
           end
         end
       end
-      if not changed then break end
-    end
-    -- 3b. "ch" : De-esser Delta a 2,8 kHz (renomme "De-ess ch") sur les parties "ch" a partir de -3 dB face aux
-    --     voyelles, memes paliers que les "s" ; les plus faibles sont laisses tels quels (22/11).
-    do
-      local its = track_items(dub_tr)
-      local rch = analyse(dub_tr, qdir, "ch", its)
-      local parts = {}
-      for i in ipairs(its) do
-        for _, q in ipairs(rch.items[i].ch_parts or {}) do parts[#parts + 1] = q end
-      end
-      table.sort(parts, function(a, b) return a[1] > b[1] end)          -- de droite a gauche
-      local ch_done, ch_weak, last_lo, ch_only = 0, 0, math.huge, 0
-      for _, q in ipairs(parts) do
-        local lo, hi, d = q[1], q[2], q[3]
-        if d < D.skip_below_db then ch_weak = ch_weak + 1
-        elseif hi <= last_lo + 1e-3 then                                 -- parties fusionnees : une seule fois
-          local mid, host = (lo + hi) / 2, nil
-          for _, it in ipairs(track_items(dub_tr)) do
-            if it.position <= mid and mid < it["end"] then host = it.id end
-          end
-          if host then
-            local ipos = r.GetMediaItemInfo_Value(host, "D_POSITION")
-            local iend = ipos + r.GetMediaItemInfo_Value(host, "D_LENGTH")
-            local part = host
-            if hi < iend - D.min_piece_s then split_xfade(host, hi) end
-            if lo > ipos + D.min_piece_s then part = split_xfade(host, lo) or host end
-            local tk = r.GetActiveTake(part)
-            -- partie "ch" qui avait deja un De-esser "s" : seul le "ch" reste (22/11 : deux De-esser sur
-            -- un meme son, c'est trop - 2:34.6 "fragmentation", debut de l'episode)
-            local had_s = false
-            if tk then
-              for i = r.TakeFX_GetCount(tk) - 1, 0, -1 do
-                local _, n = r.TakeFX_GetFXName(tk, i, "")
-                local _, rn = r.TakeFX_GetNamedConfigParm(tk, i, "renamed_name")
-                if n:find(D.fx_match, 1, true) and rn ~= D.ch_name then r.TakeFX_Delete(tk, i); had_s = true end
-              end
+      -- b) "ch"
+      if not ch_placed then
+        ch_placed = true
+        local parts = {}
+        for i in ipairs(its) do
+          for _, q in ipairs(rc.items[i].ch_parts or {}) do parts[#parts + 1] = q end
+        end
+        table.sort(parts, function(a, b) return a[1] > b[1] end)          -- de droite a gauche
+        local last_lo = math.huge
+        for _, q in ipairs(parts) do
+          local lo, hi, d = q[1], q[2], q[3]
+          if d < D.skip_below_db then ch_weak = ch_weak + 1
+          elseif hi <= last_lo + 1e-3 then                                 -- parties fusionnees : une seule fois
+            local mid, host = (lo + hi) / 2, nil
+            for _, it in ipairs(track_items(dub_tr)) do
+              if it.position <= mid and mid < it["end"] then host = it.id end
             end
-            if had_s then ch_only = ch_only + 1 end
-            local fxi = tk and r.TakeFX_AddByName(tk, D.fx, -1) or -1
-            if fxi >= 0 then
-              r.TakeFX_SetPreset(tk, fxi, D.preset)
-              r.TakeFX_SetNamedConfigParm(tk, fxi, "renamed_name", D.ch_name)
-              local thr, speed = D.base[1], D.base[2]
-              for _, lv in ipairs(D.levels) do if d > lv[1] then thr, speed = lv[2], lv[3]; break end end
-              if deess_tight() then thr = thr + D.tight_ch_offset_db end   -- essai : "ch" 1 dB plus bas
-              for pi = 0, r.TakeFX_GetNumParams(tk, fxi) - 1 do
-                local _, pn = r.TakeFX_GetParamName(tk, fxi, pi, "")
-                if pn == D.thr_param then r.TakeFX_SetParam(tk, fxi, pi, thr)
-                elseif pn == D.speed_param then r.TakeFX_SetParam(tk, fxi, pi, speed)
-                elseif pn:find("Hz", 1, true) then r.TakeFX_SetParam(tk, fxi, pi, D.ch_freq_hz) end
+            if host then
+              local ipos = r.GetMediaItemInfo_Value(host, "D_POSITION")
+              local iend = ipos + r.GetMediaItemInfo_Value(host, "D_LENGTH")
+              local part = host
+              if hi < iend - D.min_piece_s then split_xfade(host, hi) end
+              if lo > ipos + D.min_piece_s then part = split_xfade(host, lo) or host end
+              local tk = r.GetActiveTake(part)
+              -- partie "ch" qui avait deja un De-esser "s" : seul le "ch" reste (22/11 : deux De-esser sur
+              -- un meme son, c'est trop - 2:34.6 "fragmentation", debut de l'episode)
+              local had_s = false
+              if tk then
+                for i = r.TakeFX_GetCount(tk) - 1, 0, -1 do
+                  local _, n = r.TakeFX_GetFXName(tk, i, "")
+                  local _, rn = r.TakeFX_GetNamedConfigParm(tk, i, "renamed_name")
+                  if n:find(D.fx_match, 1, true) and rn ~= D.ch_name then r.TakeFX_Delete(tk, i); had_s = true end
+                end
               end
-              ch_done = ch_done + 1
-              last_lo = lo
+              if had_s then ch_only = ch_only + 1 end
+              local fxi = tk and r.TakeFX_AddByName(tk, D.fx, -1) or -1
+              if fxi >= 0 then
+                r.TakeFX_SetPreset(tk, fxi, D.preset)
+                r.TakeFX_SetNamedConfigParm(tk, fxi, "renamed_name", D.ch_name)
+                local thr, speed = D.base[1], D.base[2]
+                for _, lv in ipairs(D.levels) do if d > lv[1] then thr, speed = lv[2], lv[3]; break end end
+                if deess_tight() then thr = thr + D.tight_ch_offset_db end   -- essai : "ch" 1 dB plus bas
+                for pi = 0, r.TakeFX_GetNumParams(tk, fxi) - 1 do
+                  local _, pn = r.TakeFX_GetParamName(tk, fxi, pi, "")
+                  if pn == D.thr_param then r.TakeFX_SetParam(tk, fxi, pi, thr)
+                  elseif pn == D.speed_param then r.TakeFX_SetParam(tk, fxi, pi, speed)
+                  elseif pn:find("Hz", 1, true) then r.TakeFX_SetParam(tk, fxi, pi, D.ch_freq_hz) end
+                end
+                ch_done = ch_done + 1
+                last_lo = lo
+                changed = true
+              end
             end
           end
         end
-      end
-      -- plafond des "ch" : encore au-dessus de cap_db face aux voyelles -> seuil -1 dB par passe, jamais sous ch_floor_db
-      local ch_capped = 0
-      local function ch_fx(it)
-        local tk = r.GetActiveTake(it); if not tk then return nil end
-        for i = 0, r.TakeFX_GetCount(tk) - 1 do
-          local _, rn = r.TakeFX_GetNamedConfigParm(tk, i, "renamed_name")
-          if rn == D.ch_name then return tk, i end
-        end
-      end
-      for _ = 1, 2 do
-        local its2 = track_items(dub_tr)
-        local rc = analyse(dub_tr, qdir, "chcap", its2)
-        local changed = false
-        for i, it in ipairs(its2) do
+      elseif ch_rounds < 2 then
+        local ch_changed = false
+        for i, it in ipairs(its) do
           local top
           for _, z in ipairs(rc.items[i].ch_zones or {}) do if not top or z[3] > top then top = z[3] end end
           local tk, fxi = ch_fx(it.id)
@@ -1036,20 +1128,24 @@ local function run_deess(dub_tr, qdir)
               local new = math.max(thr - 1.0, D.ch_floor_db)
               r.TakeFX_SetParam(tk, fxi, pt, new)
               if ps and new <= D.levels[1][2] then r.TakeFX_SetParam(tk, fxi, ps, 0) end   -- Fast des -4,5
-              ch_capped = ch_capped + 1; changed = true
+              ch_capped = ch_capped + 1; changed = true; ch_changed = true
             end
           end
         end
-        if not changed then break end
+        if ch_changed then ch_rounds = ch_rounds + 1 end
       end
-      lines[#lines + 1] = string.format("De-ess ch: De-esser at %.1f kHz placed on %d \"ch\" part(s) (%d had an \"s\" De-esser, removed: only the \"ch\" one), %d weak \"ch\" left alone (below %.1f dB), %d cap correction(s) (floor %.1f dB)",
-        D.ch_freq_hz / 1000, ch_done, ch_only, ch_weak, D.skip_below_db, ch_capped, D.ch_floor_db)
+      if not changed then cap_last, cap_items = rc, its; break end
     end
+    lines[#lines + 1] = string.format("De-ess ch: De-esser at %.1f kHz placed on %d \"ch\" part(s) (%d had an \"s\" De-esser, removed: only the \"ch\" one), %d weak \"ch\" left alone (below %.1f dB), %d cap correction(s) (floor %.1f dB)",
+      D.ch_freq_hz / 1000, ch_done, ch_only, ch_weak, D.skip_below_db, ch_capped, D.ch_floor_db)
     -- 4. controle : marqueurs sur les sifflantes encore proches des voyelles
     clear_markers("QA: sifflante")   -- anciens marqueurs (avant 07/11)
     clear_markers("QA: low-sibilance"); clear_markers("QA: mid-sibilance"); clear_markers("QA: high-sibilance")
     local its = track_items(dub_tr)
-    local rk = analyse(dub_tr, qdir, "check", its)
+    local rk
+    if cap_last and same_items(cap_items, its) and KEPT then rk = reuse(qdir, "cap", "check", cap_last); reused = reused + 1
+    else rk = analyse(dub_tr, qdir, "check", its, qa_keep) end
+    if KEPT then KEPT.final = true end
     local n, above, ds = 0, 0, {}
     for i in ipairs(its) do
       for _, z in ipairs(rk.items[i].zones) do
@@ -1070,7 +1166,9 @@ local function run_deess(dub_tr, qdir)
   r.PreventUIRefresh(-1); r.UpdateArrange()
   r.Undo_EndBlock("Samahita: de-ess (De-esser Delta)", -1)
   if not ok then lines[#lines + 1] = "De-ess stopped: " .. tostring(err) end
+  if not ok then drop_kept() end
   pcall(write_sib_summary, qdir)
+  if reused > 0 then lines[#lines + 1] = string.format("De-ess: %d analysis(es) reused (pass without change, same sound)", reused) end
   lines[#lines + 1] = "De-ess analysis kept: AutoSync/qa/sibilance.txt (level of each sibilant vs vowels)"
   return lines
 end
@@ -1159,11 +1257,32 @@ local function peak_comp(dub_tr)
   return nil
 end
 
+local function find_named(tr, name)
+  for i = 0, r.TrackFX_GetCount(tr) - 1 do
+    local _, rn = r.TrackFX_GetNamedConfigParm(tr, i, "renamed_name")
+    if rn == name then return i end
+  end
+end
+
 local function get_thr(tr, fx)
   local v = r.TrackFX_GetParam(tr, fx, 0)
   return 20 * math.log(math.max(v, 1e-6), 10)
 end
 local function set_thr(tr, fx, db) r.TrackFX_SetParam(tr, fx, 0, 10 ^ (db / 20)) end
+-- 07/12 : ratio reel du compresseur (affiche "4.0:1") pour le pas de seuil ; "inf" = limiteur ;
+-- illisible ou 1:1 -> nil (threshold_step prend alors 4, le ratio de tous les ReaComp du modele GLP2026).
+local function comp_ratio(tr, fx)
+  for i = 0, r.TrackFX_GetNumParams(tr, fx) - 1 do
+    local _, n = r.TrackFX_GetParamName(tr, fx, i, "")
+    if n == "Ratio" then
+      local _, d = r.TrackFX_GetFormattedParamValue(tr, fx, i, "")
+      local v = tonumber((d or ""):match("%-?[%d%.]+"))
+      if v and v > 1.05 then return v end
+      if not v and tostring(d):lower():find("inf", 1, true) then return 1000 end
+      return nil
+    end
+  end
+end
 local function vol_db(tr)
   local v = r.GetMediaTrackInfo_Value(tr, "D_VOL")
   return v > 0 and 20 * math.log(v, 10) or -150
@@ -1246,6 +1365,13 @@ M.MUSIC_GAP_OFFSET_DB = 0.0   -- meme niveau que l anglais (16/11/2026 ; avant -
 M.GAP_EDGE_S, M.GAP_MIN_S, M.GAP_WIDEN_S, M.GAP_MIN_TOTAL_S = 0.05, 0.10, 0.10, 0.30
 M.GAP_CLEAN_DB, M.GAP_MUSIC_FLOOR_DB = 20.0, 30.0
 M.SPLIT_TRACK = "Dialogue split"
+-- 05/12  : mesure sur la PLUS LONGUE pause de l'anglais d'au moins 1,5 s, bords retires de 0,3 s
+-- (les micro-pauses entre les mots gardent la fin des mots et la reverb de la voix d'origine : musique poussee trop
+-- haut). Pause la plus longue sans musique seule : la suivante par longueur. Aucune pause >= 1,5 s : fader garde.
+M.GAP_LONG_MIN_S, M.GAP_LONG_EDGE_S = 1.5, 0.3
+-- Verification sur la piste Dialogue NON splitee ET la piste FX (07/12 : des effets dans la pause fausseraient aussi la mesure) (05/12 : le split passe par un de-noise) : sur toute la
+-- pause, le son Dialogue + FX doit etre au moins GAP_DLG_UNDER_DB sous la musique ; sinon pause suivante.
+M.GAP_DLG_UNDER_DB = 20.0
 
 local function runs(mask, n)
   local out, k = {}, 1
@@ -1296,6 +1422,7 @@ local function reference_levels(dub_tr, dlg, mus, fx_tr, qdir, pdir)
   local mus_total, fx_total = 0, 0
   local gap_note, fx_empty                                  -- pourquoi la Music n'est pas reglee ; piste FX vide
   local gzones
+  local gap_lock                -- 07/12 : pause et tranches choisies a la 1re passe, gardees aux passes suivantes
   if M.MUSIC_METHOD == "gaps" then
     local split = find_track(M.SPLIT_TRACK)
     if not split then
@@ -1306,10 +1433,16 @@ local function reference_levels(dub_tr, dlg, mus, fx_tr, qdir, pdir)
       local fin
       for _, it in ipairs(track_items(find_track("Video"))) do fin = math.max(fin or 0, it["end"]) end
       if not fin then for _, it in ipairs(track_items(dlg or dub_tr)) do fin = math.max(fin or 0, it["end"]) end end
-      local raw, tot = M.gap_zones(its, fin), 0
-      for _, z in ipairs(raw) do tot = tot + z[2] - z[1] end
-      if tot < M.GAP_MIN_TOTAL_S then gap_note = "not enough pauses in the English: music to set by ear"
-      else gzones = M.widen(raw, M.GAP_WIDEN_S, fin) end
+      local raw = M.gap_zones(its, fin)
+      -- pauses entieres (gap_zones retire GAP_EDGE_S a chaque bord) d'au moins GAP_LONG_MIN_S, plus longue d'abord
+      local cand = {}
+      for _, z in ipairs(raw) do
+        local a, b = z[1] - M.GAP_EDGE_S, z[2] + M.GAP_EDGE_S
+        if b - a >= M.GAP_LONG_MIN_S then cand[#cand + 1] = { a + M.GAP_LONG_EDGE_S, b - M.GAP_LONG_EDGE_S, b - a, a } end
+      end
+      table.sort(cand, function(x, y) return x[3] > y[3] end)
+      if #cand == 0 then gap_note = string.format("no English pause of %.1f s or more: Music fader kept", M.GAP_LONG_MIN_S)
+      else gzones = cand end
     end
   end
   local fx_zero = false
@@ -1320,11 +1453,32 @@ local function reference_levels(dub_tr, dlg, mus, fx_tr, qdir, pdir)
       local tracks = { dub_tr, mus, rt }
       if dlg then tracks[#tracks + 1] = dlg end
       if fx_tr then tracks[#tracks + 1] = fx_tr end
-      local files, err = render_stems(tracks, qdir, stamp, 8000)
+      -- 05/12 : pistes ET master dans le meme rendu (REAPER "Master mix + stems") ; le master est le seul fichier
+      -- qui ne porte le nom d'aucune piste. Sinon (ancien REAPER...) : rendu du master a part, comme avant.
+      local files, err = render_stems(tracks, qdir, stamp, 8000, "both")
       if not files then error("render: " .. tostring(err)) end
-      local mfiles, merr = render_stems({}, qdir, stamp .. "m", 8000, true)
-      if not mfiles then for _, f in pairs(files) do os.remove(f) end; error("master render: " .. tostring(merr)) end
-      local mixf = mfiles.master
+      local tnames = {}
+      for _, t in ipairs(tracks) do local _, n = r.GetTrackName(t); tnames[n] = true end
+      local all = true
+      for n in pairs(tnames) do if not files[n] then all = false end end
+      if not all then                                  -- rendu combine inattendu : pistes puis master a part, comme avant
+        for _, f in pairs(files) do os.remove(f) end
+        files, err = render_stems(tracks, qdir, stamp, 8000)
+        if not files then error("render: " .. tostring(err)) end
+      end
+      local mfiles, mixf, nunk = {}, nil, 0
+      for n, f in pairs(files) do
+        if not tnames[n] then nunk = nunk + 1; mfiles[n] = f; mixf = f end
+      end
+      for n in pairs(mfiles) do files[n] = nil end
+      if nunk ~= 1 then                                -- pas de master reconnaissable : rendu du master a part
+        for _, f in pairs(mfiles) do os.remove(f) end
+        mixf = nil
+        local merr
+        mfiles, merr = render_stems({}, qdir, stamp .. "m", 8000, true)
+        if not mfiles then for _, f in pairs(files) do os.remove(f) end; error("master render: " .. tostring(merr)) end
+        mixf = mfiles.master
+      end
       local function nm(tr) local _, n = r.GetTrackName(tr); return n end
       local function lvf(f) return f and lib.wav_levels(f, M.REF_HOP) end
       local Dv, Mu, Rf = lvf(files[nm(dub_tr)]), lvf(files[nm(mus)]), lvf(files[REFNAME])
@@ -1423,26 +1577,52 @@ local function reference_levels(dub_tr, dlg, mus, fx_tr, qdir, pdir)
           local live = {}
           for k = 1, n do if Mu[k] > -100 then live[#live + 1] = Mu[k] end end
           local floor_db = #live > 0 and (M.percentile(live, 95) - M.GAP_MUSIC_FLOOR_DB) or math.huge
-          local R, P, O, cnt = 0, 0, 0, 0
-          for _, z in ipairs(gzones) do
+          local R, P, O, cnt, used, skipped_d = 0, 0, 0, 0, nil, nil
+          if gap_lock then
+            -- 07/12 : passes suivantes : MEME pause et memes tranches que la 1re passe (le fader Music a bouge,
+            -- une autre pause aurait pu passer devant et la 2e passe aurait mesure ailleurs)
+            for _, k in ipairs(gap_lock.ks) do
+              local rp = ref_p(k)
+              if rp and k <= n then
+                R, P, O, cnt = R + rp, P + pw(Mu[k]), O + (V and V[k] and pw(V[k]) or 0) + (F and F[k] and pw(F[k]) or 0), cnt + 1
+              end
+            end
+            used, skipped_d = gap_lock.z, gap_lock.skipped
+          else
+          for _, z in ipairs(gzones) do                         -- plus longue pause d'abord ; muette : la suivante
+            local r1, p1, o1, c1, dl, ml, ks = 0, 0, 0, 0, 0, 0, {}
             for k = math.floor(z[1] / M.REF_HOP) + 1, math.min(n, math.floor(z[2] / M.REF_HOP)) do
               local pm = pw(Mu[k])
               local po = (V and V[k] and pw(V[k]) or 0) + (F and F[k] and pw(F[k]) or 0)
               local rp = ref_p(k)
+              dl, ml = dl + po, ml + pm                                  -- Dialogue + FX / musique sur toute la pause
               if rp and Mu[k] > floor_db and po < pm * pw(-M.GAP_CLEAN_DB) then
-                R, P, O, cnt = R + rp, P + pm, O + po, cnt + 1
+                r1, p1, o1, c1 = r1 + rp, p1 + pm, o1 + po, c1 + 1
+                ks[#ks + 1] = k
               end
             end
+            local under = (dl > 0 and ml > 0) and (todb(ml) - todb(dl)) or 99    -- Dialogue + FX sous la musique (dB)
+            if under < M.GAP_DLG_UNDER_DB then
+              skipped_d = (skipped_d or 0) + 1                          -- son sur Dialogue / FX : pause suivante
+            elseif c1 * M.REF_HOP >= M.GAP_MIN_TOTAL_S then
+              R, P, O, cnt, used = r1, p1, o1, c1, z; used.under = under
+              gap_lock = { z = z, ks = ks, skipped = skipped_d }
+              break
+            end
+          end
           end
           local secs = cnt * M.REF_HOP
           if secs < M.GAP_MIN_TOTAL_S then
-            gap_note = string.format("only %.1f s of English pauses with music alone: music to set by ear", secs)
+            gap_note = string.format("no English pause of %.1f s or more with music alone%s: Music fader kept", M.GAP_LONG_MIN_S,
+              skipped_d and string.format(" (%d pause(s) left out: Dialogue + FX less than %.0f dB under the music)", skipped_d, M.GAP_DLG_UNDER_DB) or "")
           else
             local Rt = R * pw(M.MUSIC_GAP_OFFSET_DB)
             if Rt - O > 0.1 * Rt and P > 0 then
               mus_step = todb((Rt - O) / P); gap_note = nil
-              mus_line = string.format("English pauses %.1f s: English video %.1f dB, Dialogue+Music+FX %.1f dB, target English %+.0f dB",
-                secs, todb(R / cnt), todb((P + O) / cnt), M.MUSIC_GAP_OFFSET_DB)
+              mus_line = string.format("longest English pause at %s (%.1f s, %.1f s of music alone measured, Dialogue + FX %s dB under the music%s): English video %.1f dB, Dialogue+Music+FX %.1f dB, target English %+.0f dB",
+                tc(used[4]), used[3], secs, (used.under or 99) >= 99 and "silent," or string.format("%.0f", used.under),
+                skipped_d and string.format(" ; %d longer pause(s) left out: Dialogue + FX less than %.0f dB under the music", skipped_d, M.GAP_DLG_UNDER_DB) or "",
+                todb(R / cnt), todb((P + O) / cnt), M.MUSIC_GAP_OFFSET_DB)
             else
               gap_note = "music muted or already covered by the other tracks in the pauses: kept"
             end
@@ -1578,13 +1758,20 @@ local function ui_draw(lines)
   gfx.set(0.12, 0.12, 0.14, 1); gfx.rect(0, 0, gfx.w, gfx.h, 1)
   gfx.setfont(1, "Arial", 17); gfx.set(0.9, 0.9, 0.92, 1)
   local y = 18
-  for _, l in ipairs(lines) do gfx.x = 18; gfx.y = y; gfx.drawstr(l); y = y + 26 end
+  for i, l in ipairs(lines) do if not (CHM and i == 1) then gfx.x = 18; gfx.y = y; gfx.drawstr(l) end; y = y + 26 end
   gfx.update()
 end
 local function ui_close() if ui.open then gfx.quit(); ui.open = false end end
 
 -- Etapes 6 et 7, puis on_done(mix_lines). Lectures en arriere-plan (defer).
 local function run_mix(dub_tr, qdir, on_done)
+  tm_reset()
+  -- 07/12 : anciens De-esser de prise retires AVANT la mesure des compresseurs (relance du mix)
+  r.Undo_BeginBlock(); r.PreventUIRefresh(1)
+  local okr, pre_lines = pcall(deess_reset, dub_tr)
+  r.PreventUIRefresh(-1); r.UpdateArrange()
+  r.Undo_EndBlock("Samahita: mix (previous de-ess removed)", -1)
+  if not okr then pre_lines = { "De-ess: previous De-esser(s) not removed before the compressors (" .. tostring(pre_lines) .. ")" } end
   local dlg, mus = find_track("Dialogue"), find_track("Music")
   local comps = {}
   local comps_bypassed = {}
@@ -1598,13 +1785,30 @@ local function run_mix(dub_tr, qdir, on_done)
     if label then n = label end
     local thr = get_thr(tr, fx)
     comps[#comps + 1] = { name = n, tr = tr, fx = fx, thr = thr, before = thr, kind = kind,
-                          target = target, tol = tol, not_above = not_above }
+                          target = target, tol = tol, not_above = not_above, ratio = comp_ratio(tr, fx) }
   end
-  add_comp(dub_tr, "peak", M.DUB_PEAK_GR, M.DUB_TOL, true)    -- Dub : pointe 6-7 dB, jamais au-dessus (21/11)
-  -- compresseur de pointes (21/11) : reglages fixes, seuil regle par la mesure (2-3 dB en pointe)
-  local pfx = peak_comp(dub_tr)
   local peak_note
-  if pfx then
+  local fx_a, fx_b = find_named(dub_tr, M.COMP_A_NAME), find_named(dub_tr, M.COMP_B_NAME)
+  local chain_ab = fx_b ~= nil
+  local pfx
+  if chain_ab then
+    -- 07/12 : chaine A+B : A mesure seulement (target nil), B regle (reduction moyenne pendant la parole)
+    if fx_a then add_comp(dub_tr, "peak", nil, nil, nil, fx_a, "Dub A (peaks)") end
+    local nb = #comps
+    add_comp(dub_tr, "mean", M.B_GR, M.B_TOL, false, fx_b, "Dub B (leveling)")
+    if #comps > nb then comps[#comps].lo, comps[#comps].hi = M.B_THR_MIN, M.B_THR_MAX end
+    peak_note = "Dub compressors: chain A+B (A fixed, measured only ; B set for a mean reduction of "
+      .. string.format("%.1f dB while the dubber speaks)", M.B_GR)
+  end
+  local n0 = #comps
+  if not chain_ab then
+  add_comp(dub_tr, "peak", M.DUB_PEAK_GR, M.DUB_TOL, true)    -- Dub : pointe 6-7 dB, jamais au-dessus (21/11)
+  end
+  local main_c = #comps > n0 and comps[#comps] or nil
+  -- compresseur de pointes (21/11) : reglages fixes, seuil regle par la mesure (2-3 dB en pointe)
+  if not chain_ab then pfx = peak_comp(dub_tr) end
+  if chain_ab then
+  elseif pfx then
     -- reglages du modele gardes ; seule exception : un ratio "inf" (bug du mix avant le 23/11) est remis a 4
     local ri
     for i = 0, r.TrackFX_GetNumParams(dub_tr, pfx) - 1 do
@@ -1617,7 +1821,9 @@ local function run_mix(dub_tr, qdir, on_done)
         fixed = set_by_display(dub_tr, pfx, "Ratio", M.PEAK_SET.Ratio) and " ; ratio inf -> 4" or " ; ratio inf, not corrected"
       end
     end
+    local n1 = #comps
     add_comp(dub_tr, "peak", M.PEAK_GR, M.PEAK_TOL, true, pfx, "Dub peak")
+    if main_c and #comps > n1 then comps[#comps].after = main_c end   -- en serie, apres le compresseur principal
     peak_note = (r.TrackFX_GetEnabled(dub_tr, pfx) and "Dub peak compressor (template): threshold set"
                  or "Dub peak compressor (template): bypassed, not set") .. fixed
   else
@@ -1635,6 +1841,7 @@ local function run_mix(dub_tr, qdir, on_done)
   local fx_tr = find_track("FX") or find_track("SFX")
   local mus_vol0, fx_vol0 = mus and vol_db(mus), fx_tr and vol_db(fx_tr)
   local lines, history, metrics = {}, {}, {}
+  for _, l in ipairs(pre_lines or {}) do lines[#lines + 1] = l end
   for _, n in ipairs(comps_bypassed) do lines[#lines + 1] = n .. " compressor: bypassed in the template, not adjusted" end
   if peak_note then lines[#lines + 1] = peak_note end
   local _, projfn = r.EnumProjects(-1, "")
@@ -1659,14 +1866,17 @@ local function run_mix(dub_tr, qdir, on_done)
     if mus then set_vol_db(mus, final_mus) end
     if fx_tr then set_vol_db(fx_tr, final_fx) end
     r.Undo_EndBlock("Samahita: mix (Music/FX levels, compressors, Dub limiter, Dialogue volume)", -1)
+    tm_step("Music / FX levels")
     ui_draw({ "Samahita — Mix", "De-ess: rendering and analysing the Dub track..." })
     for _, l in ipairs(run_deess(dub_tr, qdir)) do lines[#lines + 1] = l end
+    tm_step("de-ess")
     ui_close()
     on_done(lines)
   end
 
   -- 6c. Music / FX d'apres la video anglaise, sur le mix final (apres compresseurs et Dialogue)
   local function levels_then_finish()
+    tm_step("Dub level + Dialogue volume")
     ui_draw({ "Samahita — Mix", "Music / FX: comparing with the English video (-15 LUFS-I)..." })
     if pdir and mus then
       for _, l in ipairs(reference_levels(dub_tr, dlg, mus, fx_tr, qdir, pdir)) do lines[#lines + 1] = l end
@@ -1674,7 +1884,7 @@ local function run_mix(dub_tr, qdir, on_done)
     finish()
   end
 
-  local function limiter_level()
+  local function limiter_level(dub_file)
     for i = 0, r.TrackFX_GetCount(dub_tr) - 1 do
       local _, n = r.TrackFX_GetFXName(dub_tr, i, "")
       if tostring(n):find("Loudness Limiter", 1, true) and r.TrackFX_GetEnabled(dub_tr, i) then lim_fx = i; break end
@@ -1683,27 +1893,38 @@ local function run_mix(dub_tr, qdir, on_done)
     -- 23/11  : gain du limiteur FIXE (celui du modele) ; le make-up auto du compresseur principal
     -- garde la sortie stable (test : 0,6 dB d'ecart sur 8 dB de seuil). Le mix mesure seulement le niveau.
     local g = r.TrackFX_GetParam(dub_tr, lim_fx, 0)
-    ui_draw({ "Samahita — Mix", "Dub limiter: measuring the Dub level..." })
-    local files = render_stems({ dub_tr }, qdir, "limlvl-" .. os.date("%H%M%S"))
-    local _, dn = r.GetTrackName(dub_tr)
-    local f = files and files[dn]
-    local L = f and measure(f, 0)
-    if files then for _, x in pairs(files) do os.remove(x) end end
+    local L
+    if dub_file then
+      L = measure(dub_file, 0)                       -- 05/12 : meme rendu que le volume du Dialogue
+    else
+      ui_draw({ "Samahita — Mix", "Dub limiter: measuring the Dub level..." })
+      local files = render_stems({ dub_tr }, qdir, "limlvl-" .. os.date("%H%M%S"))
+      local _, dn = r.GetTrackName(dub_tr)
+      local f = files and files[dn]
+      L = f and measure(f, 0)
+      if files then for _, x in pairs(files) do os.remove(x) end end
+    end
     if not L then
       lines[#lines + 1] = string.format("Dub limiter gain: %+.1f dB (fixed) ; Dub level not measured (render)", g)
     elseif math.abs(L - M.DUB_LUFS) > M.DUB_LUFS_WARN then
-      lines[#lines + 1] = string.format("WARNING Dub level %.1f LUFS-I, outside %.0f +- %.0f (limiter gain %+.1f dB, fixed, not changed) : to check by ear",
-        L, M.DUB_LUFS, M.DUB_LUFS_WARN, g)
+      lines[#lines + 1] = string.format("WARNING Dub level %.1f LUFS-I, outside %.0f +- %.0f (limiter gain %+.1f dB, fixed, not changed ; gain for %.0f: about %+.1f dB) : to check by ear",
+        L, M.DUB_LUFS, M.DUB_LUFS_WARN, g, M.DUB_LUFS, g + M.DUB_LUFS - L)
     else
-      lines[#lines + 1] = string.format("Dub level %.1f LUFS-I (target %.0f +- %.0f ; limiter gain %+.1f dB, fixed)", L, M.DUB_LUFS, M.DUB_LUFS_WARN, g)
+      lines[#lines + 1] = string.format("Dub level %.1f LUFS-I (target %.0f +- %.0f ; limiter gain %+.1f dB, fixed ; gain for %.0f: about %+.1f dB)",
+        L, M.DUB_LUFS, M.DUB_LUFS_WARN, g, M.DUB_LUFS, g + M.DUB_LUFS - L)
     end
   end
 
   local function dialogue_volume()
-    pcall(limiter_level)
-    ui_draw({ "Samahita — Mix", "Dialogue volume: rendering and measuring..." })
-    if not dlg then lines[#lines + 1] = "Dialogue volume: skipped (no \"Dialogue\" track)"; return levels_then_finish() end
+    tm_step("compressors")
+    ui_draw({ "Samahita — Mix", "Dub level + Dialogue volume: rendering and measuring..." })
+    if not dlg then
+      pcall(limiter_level)
+      lines[#lines + 1] = "Dialogue volume: skipped (no \"Dialogue\" track)"; return levels_then_finish()
+    end
+    -- 05/12 : un seul rendu (Dub + Dialogue) pour le niveau du Dub (limiteur) et le volume du Dialogue
     local files, err = render_stems({ dub_tr, dlg }, qdir, "mixvol-" .. os.date("%H%M%S"))
+    pcall(limiter_level, files and files[dub_name] or nil)
     if not files then lines[#lines + 1] = "Dialogue volume: skipped (render: " .. tostring(err) .. ")"; return levels_then_finish() end
     local _, dlg_name = r.GetTrackName(dlg)
     local fr, en = block_levels(files[dub_name], files[dlg_name], dub_tr)
@@ -1724,7 +1945,7 @@ local function run_mix(dub_tr, qdir, on_done)
   end
 
   local function after_capture()
-    metrics = M.live_metrics(job.samples, dub_name, kinds)
+    metrics = M.live_metrics(job.samples, dub_name, kinds, chain_ab and M.SPEECH_GATE_DB or nil)
     -- Garde-fou (16/11, Global test copie) : toutes les reductions lues a 0,0 dB (meme le Dub,
     -- toujours compresse ~5 dB) = releve rate, pas une vraie mesure. Sans ce garde-fou, le seuil du
     -- Dialogue descendait a -60 dB (anglais ecrase, fader pousse a +6). On garde alors les seuils.
@@ -1743,6 +1964,7 @@ local function run_mix(dub_tr, qdir, on_done)
     local done = true
     if pass < 4 then
       for _, c in ipairs(comps) do
+        c.moved = 0
         if c.target then
           local g = metrics[c.name] or 0
           local ok
@@ -1750,9 +1972,18 @@ local function run_mix(dub_tr, qdir, on_done)
           else ok = math.abs(g - c.target) <= c.tol end
           if not ok then
             done = false
-            local aim = c.not_above and (c.target - c.tol / 2) or c.target
-            c.thr = math.max(-60, math.min(0, c.thr + M.threshold_step(g, aim)))
-            set_thr(c.tr, c.fx, c.thr)
+            -- 07/12 : compresseur de pointes EN SERIE apres le principal : si le principal vient de bouger de plus
+            -- de 1 dB, ce que le compresseur de pointes recoit a change et sa mesure ne vaut plus ; il attend la
+            -- passe suivante (sauf a la 3e, la derniere qui regle encore).
+            if not (c.after and math.abs(c.after.moved or 0) > 1.0 and pass < 3) then
+              local aim = c.not_above and (c.target - c.tol / 2) or c.target
+              local want = c.thr + M.threshold_step(g, aim, c.ratio)
+              local new = math.max(c.lo or -60, math.min(c.hi or 0, want))
+              c.clamped = (c.lo or c.hi) and math.abs(new - want) > 0.01 and new or nil
+              c.moved = new - c.thr
+              c.thr = new
+              set_thr(c.tr, c.fx, c.thr)
+            end
           end
         end
       end
@@ -1765,8 +1996,12 @@ local function run_mix(dub_tr, qdir, on_done)
         lines[#lines + 1] = string.format("%s compressor (%s reduction, target %.1f): threshold %.2f -> %.2f dB [%s]",
           c.name, c.kind == "peak" and "peak" or "mean", c.target, c.before, c.thr, table.concat(h, " ; "))
       else
-        lines[#lines + 1] = string.format("%s compressor: threshold kept (%.2f dB), mean reduction %.1f dB",
-          c.name, c.before, metrics[c.name] or 0)
+        lines[#lines + 1] = string.format("%s compressor: threshold kept (%.2f dB), %s reduction %.1f dB [%s]",
+          c.name, c.before, c.kind == "peak" and "peak" or "mean", metrics[c.name] or 0, table.concat(h, " ; "))
+      end
+      if c.clamped then
+        lines[#lines + 1] = string.format("WARNING %s: threshold stopped at its limit (%.0f dB, range %.0f to %.0f): atypical voice, check by ear",
+          c.name, c.clamped, c.lo or -60, c.hi or 0)
       end
     end
     return true
@@ -1793,6 +2028,10 @@ local function run_mix(dub_tr, qdir, on_done)
         local ok, v = r.TrackFX_GetNamedConfigParm(c.tr, c.fx, "GainReduction_dB")
         row[c.name] = ok and tonumber(v) or nil
         if not ok then job.notok = (job.notok or 0) + 1 end
+      end
+      if chain_ab then                                     -- 07/12 : niveau du Dub (porte de parole)
+        local pk = math.max(r.Track_GetPeakInfo(dub_tr, 0), r.Track_GetPeakInfo(dub_tr, 1))
+        row.__lvl = pk > 1e-6 and 20 * math.log(pk, 10) or -120
       end
       job.samples[#job.samples + 1] = row
     end
@@ -1821,6 +2060,21 @@ end
 
 -- Mode chaine (Shift+Ctrl+G) : demande "id" dans l'ExtState AutoSync_chain/mix_request.
 -- Aucune fenetre de message : le texte part dans mix_report ("id|ok|lignes" ou "id|error|texte").
+-- 05/12  : dans la chaine Shift+Ctrl+G, pas de fenetre : le texte que ce script affichait part dans la
+-- fenetre de la chaine (ExtState AutoSync_chain/progress). gfx remplace par une fenetre invisible (la boucle continue).
+local function chain_quiet()
+  local txt = {}
+  gfx = setmetatable({
+    w = 480, h = 170, x = 0, y = 0,
+    init = function() end, quit = function() end, getchar = function() return 0 end, showmenu = function() return 0 end,
+    measurestr = function() return 0, 0 end,
+    drawstr = function(s) s = tostring(s or ""); if s:find("%S") then txt[#txt + 1] = s end end,
+    update = function()
+      if #txt > 0 then reaper.SetExtState("AutoSync_chain", "progress", "Mix: " .. table.concat(txt, " - "), false) end
+      txt = {}
+    end,
+  }, { __index = function() return function() end end })
+end
 local CHM = nil
 local function box(status, text)
   if CHM then
@@ -1835,7 +2089,7 @@ end
 local function main()
   do
     local v = r.GetExtState("AutoSync_chain", "mix_request")
-    if v ~= "" then r.DeleteExtState("AutoSync_chain", "mix_request", false); CHM = v:match("^([^|]+)") end
+    if v ~= "" then r.DeleteExtState("AutoSync_chain", "mix_request", false); CHM = v:match("^([^|]+)"); chain_quiet() end
   end
   local _, projfn = r.EnumProjects(-1, "")
   local pdir = projfn and projfn:match("(.+)[/\\]")
@@ -1941,6 +2195,10 @@ local function main()
   r.RecursiveCreateDirectory(qdir, 0)
   run_mix(dub_tr, qdir, function(mix_lines)
     local qa_path, measured = qa_report(adir, dub_tr, res, report, mix_lines)
+    tm_step("QA report")
+    local tml = tm_line()
+    mix_lines[#mix_lines + 1] = tml
+    local fq = io.open(qa_path, "ab"); if fq then fq:write("\n## Timing\n\n- " .. tml .. "\n"); fq:close() end
     local out = {}
     for _, l in ipairs(report) do out[#out + 1] = l end
     for _, l in ipairs(mix_lines) do out[#out + 1] = l end

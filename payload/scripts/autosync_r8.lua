@@ -45,6 +45,21 @@ local DUB_WORDS = nil  -- mots du doublage (temps source) pour borner les fondus
 local RATE_MIN, RATE_MAX = 0.90, 1.10
 
 -- ── mode chaine ─────────────────────────────────────────────
+-- 05/12  : dans la chaine Shift+Ctrl+G, pas de fenetre : le texte que ce script affichait part dans la
+-- fenetre de la chaine (ExtState AutoSync_chain/progress). gfx remplace par une fenetre invisible (la boucle continue).
+local function chain_quiet()
+  local txt = {}
+  gfx = setmetatable({
+    w = 480, h = 170, x = 0, y = 0,
+    init = function() end, quit = function() end, getchar = function() return 0 end, showmenu = function() return 0 end,
+    measurestr = function() return 0, 0 end,
+    drawstr = function(s) s = tostring(s or ""); if s:find("%S") then txt[#txt + 1] = s end end,
+    update = function()
+      if #txt > 0 then reaper.SetExtState("AutoSync_chain", "progress", "R8: " .. table.concat(txt, " - "), false) end
+      txt = {}
+    end,
+  }, { __index = function() return function() end end })
+end
 local CHR = nil
 do
   local v = r.GetExtState("AutoSync_chain", "r8_request")
@@ -52,6 +67,7 @@ do
     r.DeleteExtState("AutoSync_chain", "r8_request", false)
     local id, voice = v:match("^([^|]*)|?([^|]*)")
     CHR = { id = id, voice = voice }
+    chain_quiet()
   end
 end
 local function done_msg(status, text)
@@ -139,6 +155,88 @@ local function items_info()
   return out, by_guid
 end
 
+-- ── Coupes recalees sur le vrai silence (05/12) ──
+-- Les temps des mots d'ElevenLabs sont trop imprecis pour couper (mesure sur 2 projets : ecart median ~100 ms,
+-- plus de 340 ms pour 1 mot sur 10 ; une coupe au milieu d'une "pause" annoncee n'etait dans un vrai silence que
+-- 3 a 43 % du temps). Chaque coupe de R8 est donc recalee sur le silence le plus proche dans le son du Dub,
+-- a +-SNAP_WIN_S, silence = au moins SNAP_SIL_DB sous la voix (90e centile de l'item), 20 ms d'affilee (meme
+-- critere que les coupes du de-ess). La partie garde sa place face a l'anglais (seul le point de coupe bouge).
+-- Pas de silence : coupe gardee, fondu minimal, marqueur QA. Les fondus et le garde-fou anti-chevauchement
+-- utilisent ce silence mesure, plus les temps des mots.
+local SNAP_WIN_S, SNAP_SIL_DB, SNAP_HOP, SNAP_MIN_PIECE = 0.30, 20.0, 0.005, 0.05
+local R8STATS = { snap_n = 0, snap_sum = 0, snap_max = 0, nosil = 0, push_n = 0, push_sum = 0, push_max = 0, moves = {} }
+
+local function item_env(item)
+  local take = r.GetActiveTake(item)
+  if not take or r.TakeIsMIDI(take) then return nil end
+  local prate = r.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE")
+  if not prate or prate <= 0 then prate = 1 end
+  local src = r.GetMediaItemTake_Source(take)
+  local nch = math.max(1, math.min(2, src and r.GetMediaSourceNumChannels(src) or 1))
+  local aa = r.CreateTakeAudioAccessor(take)
+  if not aa then return nil end
+  local a0, a1 = r.GetAudioAccessorStartTime(aa), r.GetAudioAccessorEndTime(aa)
+  local sr = 24000
+  local hop = math.floor(SNAP_HOP * sr + 0.5)
+  local nfr = math.floor((a1 - a0) * sr / hop)
+  local env = { t0 = a0, hop = hop / sr, rate = prate }    -- hop en temps de prise ; item = prise / vitesse
+  local chunk = 2000
+  local buf = r.new_array(chunk * hop * nch)
+  local f = 0
+  while f < nfr do
+    local nf = math.min(chunk, nfr - f)
+    buf.clear()
+    r.GetAudioAccessorSamples(aa, sr, nch, a0 + f * hop / sr, nf * hop, buf)
+    for i = 0, nf - 1 do
+      local s, base = 0, i * hop * nch
+      for j = 1, hop * nch do local v = buf[base + j]; s = s + v * v end
+      env[f + i + 1] = 10 * math.log(s / (hop * nch) + 1e-12, 10)
+    end
+    f = f + nf
+  end
+  r.DestroyAudioAccessor(aa)
+  local act = {}
+  for i = 1, #env do if env[i] > -60 then act[#act + 1] = env[i] end end
+  if #act < 20 then return nil end
+  table.sort(act)
+  env.sil = act[math.max(1, math.floor(#act * 0.9))] - SNAP_SIL_DB
+  return env
+end
+local function env_frame(env, u) return math.floor(u * env.rate / env.hop) + 1 end
+local function env_silent(env, i)
+  for j = i - 2, i + 1 do local v = env[j]; if not v or v >= env.sil then return false end end
+  return true
+end
+-- milieu de la plage silencieuse qui contient la tranche i (temps de l'item), borne a [umin, umax]
+local function env_mid(env, i, umin, umax)
+  local a, b = i, i
+  while env[a - 1] and env[a - 1] < env.sil do a = a - 1 end
+  while env[b + 1] and env[b + 1] < env.sil do b = b + 1 end
+  local um = ((a - 1) + b) / 2 * env.hop / env.rate
+  return math.max(umin, math.min(umax, um))
+end
+-- silence le plus proche de u (temps de l'item), dans [umin, umax] ; coupe au milieu de ce silence.
+-- Renvoie u recale, trouve ?
+local function snap_cut(env, u, umin, umax)
+  local i0 = env_frame(env, u)
+  if u >= umin and u <= umax and env_silent(env, i0) then return env_mid(env, i0, umin, umax), true end
+  for d = 1, math.floor(SNAP_WIN_S * env.rate / env.hop) do
+    for _, i in ipairs({ i0 - d, i0 + d }) do
+      local ui = (i - 0.5) * env.hop / env.rate
+      if ui >= umin and ui <= umax and env_silent(env, i) then return env_mid(env, i, umin, umax), true end
+    end
+  end
+  return u, false
+end
+-- silence mesure avant et apres u (jusqu'a XFADE_S)
+local function env_extent(env, u)
+  local i, n = env_frame(env, u), math.floor(XFADE_S * env.rate / env.hop)
+  local b, a = 0, 0
+  for d = 1, n do local v = env[i - d]; if not v or v >= env.sil then break end; b = d end
+  for d = 0, n - 1 do local v = env[i + d]; if not v or v >= env.sil then break end; a = d + 1 end
+  return b * env.hop / env.rate, a * env.hop / env.rate
+end
+
 local function split_xfade(item, at)
   local cmd = r.NamedCommandLookup(SPLIT_XFADE)
   if not cmd or cmd == 0 then error("SWS action " .. SPLIT_XFADE .. " not found: is SWS installed?") end
@@ -169,6 +267,33 @@ local function calage_block(item, parts, dub_tr)
   local take = r.GetActiveTake(item)
   local pos0, len0 = r.GetMediaItemInfo_Value(item, "D_POSITION"), r.GetMediaItemInfo_Value(item, "D_LENGTH")
   local offs, rate = r.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS"), r.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE")
+  -- coupes recalees sur le vrai silence du son (05/12), avant de couper
+  local env = item_env(item)
+  if env then
+    for k = 2, #parts do
+      local u = (parts[k].src_start - offs) / rate
+      local umin = ((parts[k - 1].src_start - offs) / rate) + SNAP_MIN_PIECE
+      if k == 2 then umin = SNAP_MIN_PIECE end
+      local umax = (k < #parts) and (((parts[k + 1].src_start - offs) / rate) - SNAP_MIN_PIECE) or (len0 - SNAP_MIN_PIECE)
+      local nu, found = snap_cut(env, u, umin, umax)
+      if found then
+        local dt = nu - u
+        if math.abs(dt) > 1e-4 then
+          R8STATS.moves[#R8STATS.moves + 1] = { s0 = parts[k].src_start, s1 = parts[k].src_start + dt * rate, dp = dt }
+          parts[k].src_start = parts[k].src_start + dt * rate
+          parts[k].pos = parts[k].pos + dt
+          R8STATS.snap_n = R8STATS.snap_n + 1
+          R8STATS.snap_sum = R8STATS.snap_sum + math.abs(dt)
+          R8STATS.snap_max = math.max(R8STATS.snap_max, math.abs(dt))
+        end
+        parts[k].sb, parts[k].sa = env_extent(env, nu)
+      else
+        parts[k].sb, parts[k].sa = 0, 0
+        R8STATS.nosil = R8STATS.nosil + 1
+        r.AddProjectMarker2(0, false, pos0 + u, 0, "QA: R8 cut without silence nearby (listen)", -1, 0)
+      end
+    end
+  end
   local cuts = {}
   for k = 2, #parts do
     local t = pos0 + (parts[k].src_start - offs) / rate
@@ -204,17 +329,36 @@ local function calage_block(item, parts, dub_tr)
   end
   for k = 1, #pieces - 1 do
     local A, B = pieces[k], pieces[k + 1]
-    local before, after = silence_around(parts[k + 1].src_start)
+    local before, after
+    if parts[k + 1].sb then before, after = parts[k + 1].sb, parts[k + 1].sa      -- silence mesure sur le son (05/12)
+    else before, after = silence_around(parts[k + 1].src_start) end
     local apos = r.GetMediaItemInfo_Value(A, "D_POSITION")
     local aend = apos + r.GetMediaItemInfo_Value(A, "D_LENGTH")
     local bpos = r.GetMediaItemInfo_Value(B, "D_POSITION")
     local overlap = aend - bpos
+    -- garde-fou (05/12) : la fin parlee de A depasserait le debut parle de B -> B repousse juste assez
+    if bpos > apos and overlap > before + after + 1e-4 then
+      local push = overlap - (before + after)
+      r.SetMediaItemInfo_Value(B, "D_POSITION", bpos + push)
+      bpos = bpos + push; overlap = aend - bpos
+      R8STATS.push_n = R8STATS.push_n + 1
+      R8STATS.push_sum = R8STATS.push_sum + push
+      R8STATS.push_max = math.max(R8STATS.push_max, push)
+      r.AddProjectMarker2(0, false, bpos, 0, string.format("QA: R8 guard +%.0f ms (words would overlap)", push * 1000), -1, 0)
+    end
     if bpos > apos and overlap > 1e-4 and overlap <= before + 1e-4 then
       -- le bout qui chevauche est du silence (chevauchement <= silence avant la coupe) : on peut raccourcir
       local xf = math.max(math.min(XFADE_S, overlap, after), 0.005)
       r.SetMediaItemInfo_Value(A, "D_LENGTH", bpos + xf - apos)
       r.SetMediaItemInfo_Value(A, "D_FADEOUTLEN", 0); r.SetMediaItemInfo_Value(A, "D_FADEOUTLEN_AUTO", xf)
       r.SetMediaItemInfo_Value(B, "D_FADEINLEN", 0);  r.SetMediaItemInfo_Value(B, "D_FADEINLEN_AUTO", xf)
+    elseif bpos > apos and overlap > before + 1e-4 then
+      -- la parole de A finit dans le silence de tete de B : A s'arrete apres sa parole, fondus dans ce silence
+      local wend = aend - before
+      local fa = math.max(math.min(XFADE_S, bpos + after - wend), 0.005)
+      r.SetMediaItemInfo_Value(A, "D_LENGTH", wend + fa - apos)
+      r.SetMediaItemInfo_Value(A, "D_FADEOUTLEN_AUTO", 0); r.SetMediaItemInfo_Value(A, "D_FADEOUTLEN", fa)
+      r.SetMediaItemInfo_Value(B, "D_FADEINLEN_AUTO", 0);  r.SetMediaItemInfo_Value(B, "D_FADEINLEN", math.max(math.min(XFADE_S, after), 0.005))
     elseif overlap <= 1e-4 then                      -- bout a bout ou separees : fondu de chaque cote
       r.SetMediaItemInfo_Value(A, "D_FADEOUTLEN_AUTO", 0); r.SetMediaItemInfo_Value(A, "D_FADEOUTLEN", math.max(before, 0.005))
       r.SetMediaItemInfo_Value(B, "D_FADEINLEN_AUTO", 0);  r.SetMediaItemInfo_Value(B, "D_FADEINLEN", math.max(after, 0.005))
@@ -268,6 +412,7 @@ end
 
 -- ── application des corrections ─────────────────────────────
 local function apply(out, lines)
+  R8STATS = { snap_n = 0, snap_sum = 0, snap_max = 0, nosil = 0, push_n = 0, push_sum = 0, push_max = 0, moves = {} }
   local dub_tr = find_track(DUB_TRACK)
   local _, by_guid = items_info()
   local n_cal, n_move, errs = 0, 0, {}
@@ -311,10 +456,14 @@ local function apply(out, lines)
     end
     if p.rate then
       local hit
+      local ps, ppos = p.s, p.pos
+      for _, mv in ipairs(R8STATS.moves) do                -- coupe recalee sur le silence (05/12)
+        if math.abs(mv.s0 - p.s) < 0.02 then ps, ppos = mv.s1, p.pos + mv.dp; break end
+      end
       for _, x in ipairs(live) do
         -- meme debut dans la source et meme position (le nom de fichier n'est pas compare : NFC cote Python,
         -- NFD possible cote macOS pour les noms accentues)
-        if math.abs(x.offs - p.s) < 0.02 and math.abs(x.pos - p.pos) < 0.05 then hit = x.it; break end
+        if math.abs(x.offs - ps) < 0.02 and math.abs(x.pos - ppos) < 0.05 then hit = x.it; break end
       end
       if hit then
         local okr, err = pcall(set_rate, hit, p.rate)
@@ -328,6 +477,12 @@ local function apply(out, lines)
     end
   end
   lines[#lines + 1] = string.format("R8: %d block(s) realigned or split, %d already-split block(s) moved", n_cal, n_move)
+  local S8 = R8STATS
+  lines[#lines + 1] = string.format("R8 cuts on the real silence (+-%d ms, %d dB under the voice): %d moved%s, %d without silence nearby (marker)",
+    SNAP_WIN_S * 1000, SNAP_SIL_DB, S8.snap_n,
+    S8.snap_n > 0 and string.format(" (mean %.0f ms, max %.0f ms)", S8.snap_sum / S8.snap_n * 1000, S8.snap_max * 1000) or "", S8.nosil)
+  lines[#lines + 1] = S8.push_n > 0 and string.format("R8 overlap guard: %d block(s) pushed later so that words do not overlap (mean %.0f ms, max %.0f ms, marker)",
+    S8.push_n, S8.push_sum / S8.push_n * 1000, S8.push_max * 1000) or "R8 overlap guard: no word overlap"
   lines[#lines + 1] = string.format("Speed-up: %d block(s) sped up (max x%.2f), %d too long (marker)%s", n_rate,
     out.rate_max or RATE_MAX, n_long, missing > 0 and (", " .. missing .. " not found") or "")
   if #(out.failed or {}) > 0 then

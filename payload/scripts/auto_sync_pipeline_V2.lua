@@ -2962,6 +2962,23 @@ local function ch_take_request()
     ch_report("error", "unexpected input window: " .. tostring(title))
     return false, ""
   end
+  -- 05/12  : pas de console pendant la chaine : tout va dans <projet>/AutoSync/sync_console_log.txt
+  -- et la derniere ligne s'affiche dans la fenetre de la chaine (AutoSync_chain/progress).
+  local _, fn = reaper.EnumProjects(-1, "")
+  local pd = fn and fn:match("(.+)[/\\]")
+  local sp = package.config:sub(1, 1)
+  if pd then reaper.RecursiveCreateDirectory(pd .. sp .. "AutoSync", 0) end
+  local lf = pd and io.open(pd .. sp .. "AutoSync" .. sp .. "sync_console_log.txt", "w")
+  reaper.ShowConsoleMsg = function(s)
+    s = tostring(s or "")
+    if lf then lf:write(s); lf:flush() end
+    local last
+    for ln in s:gmatch("[^\r\n]+") do if ln:find("%S") then last = ln end end
+    if last then
+      reaper.SetExtState("AutoSync_chain", "progress", "Sync: " .. last:gsub("^%s+", ""):gsub("═", ""):gsub("─", ""):sub(1, 140), false)
+    end
+  end
+  reaper.ClearConsole = function() end
   return true
 end
 

@@ -413,7 +413,10 @@ local function step(name)
   RUN.steps[#RUN.steps + 1] = st
   return st
 end
-local function set(st, state, detail) st.state = state; st.detail = detail or st.detail end
+local function set(st, state, detail)
+  st.state = state; st.detail = detail or st.detail
+  r.DeleteExtState("AutoSync_chain", "progress", false)     -- 05/12 : avancement detaille, remis a zero a chaque etape
+end
 
 local function count_items(name)
   for i = 0, r.CountTracks(0) - 1 do
@@ -841,7 +844,7 @@ local function frame()
   ImGui.SameLine(ctx, 110)
   if ImGui.RadioButton(ctx, "REAPER session", S.dub == 1) then S.dub = 1 end
   ImGui.SameLine(ctx, 0, 14)
-  if ImGui.RadioButton(ctx, "RP + Audio files", S.dub == 5) then S.dub = 5 end
+  if ImGui.RadioButton(ctx, "RP + Audio Files with Timing (T00:00:00.000)", S.dub == 5) then S.dub = 5 end
   ImGui.SameLine(ctx, 0, 14)
   if ImGui.RadioButton(ctx, "RP + Manual", S.dub == 6) then S.dub = 6 end
   ImGui.Dummy(ctx, 1, 1); ImGui.SameLine(ctx, 110)
@@ -926,6 +929,10 @@ local function frame()
                   (st.state == "running") and ORANGE or GREY
       line(col, string.format("  %-14s %s", st.name, st.state))
       if st.detail ~= "" then ImGui.TextWrapped(ctx, "      " .. st.detail:gsub("\t", "\n      ")) end
+      if st.state == "running" then                         -- 05/12 : ce que fait l'etape (sans fenetre a elle)
+        local pg = r.GetExtState("AutoSync_chain", "progress")
+        if pg ~= "" then ImGui.TextColored(ctx, ORANGE, "      " .. pg) end
+      end
     end
     if RUN.finished then line(RUN.ok and GREEN or 0xE06060FF, RUN.text) end
     if ImGui.SmallButton(ctx, "Copy text") then ImGui.SetClipboardText(ctx, run_text()) end

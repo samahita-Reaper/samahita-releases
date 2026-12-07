@@ -1,4 +1,4 @@
-desc:Loudness Limiter Delta v1 (true-peak limiter, target loudness, LUFS / PPM meters)
+desc:Loudness Limiter Delta v1.1 (true-peak limiter, target loudness, LUFS / PPM meters)
 //author: Samahita
 //license: MIT
 //tags: limiter true peak loudness LUFS EBU R128 BS.1770 meter mastering voice
@@ -10,6 +10,8 @@ desc:Loudness Limiter Delta v1 (true-peak limiter, target loudness, LUFS / PPM m
 //   "Apply" adds (target - integrated) to Gain and restarts the measurement.
 // Meters: momentary (400 ms), short-term (3 s), integrated, LRA (EBU Tech 3342),
 //   true peak max, digital PPM in/out (20 dB / 1.7 s fall), gain reduction, 60 s history.
+// v1.1 (07/12/2026) : gain reduction meter keeps its peak (white mark + number) for 3 s, then falls
+//   at 6 dB/s ; "max" = largest reduction since the last Reset (readable during fast passages).
 // Nothing is raised automatically: the only moving part is the limiter, which only lowers peaks.
 // Latency 78 samples at 48 kHz (1.6 ms), compensated by REAPER.
 
@@ -101,7 +103,7 @@ function tp_ring(rg, wp) local(p, j, s, m) (
 function reset_meters() (
   memset(BLK, 0, 32); memset(HIP, 0, 750); memset(HIN, 0, 750); memset(HSP, 0, 750); memset(HSN, 0, 750);
   nblk = 0; bpos = 0; bacc = 0; bcnt = 0;
-  Lm = Ls = Li = -100; lra = 0; tpmax = 0; tpmax_in = 0;
+  Lm = Ls = Li = -100; lra = 0; tpmax = 0; tpmax_in = 0; grmax = 0; grhold = 0;   // v1.1
   memset(HS, 0, 600); memset(HM, 0, 600); memset(HG, 0, 600); hpos = 0;
   memset(WG, 0, 300); wpos3 = 0; wcount = 0;
 );
@@ -149,7 +151,7 @@ n = -1; gin = pow(10, slider1 / 20);
 cur = 1; sus = 1; acc = LA + 1;
 i = 0; loop(LA + 1, CRR[i] = 1; i += 1;);
 qh = 0; qt = 0;
-pk0 = pk1 = pi0 = pi1 = 0; grnow = 0; grblk = 0;
+pk0 = pk1 = pi0 = pi1 = 0; grnow = 0; grblk = 0; grhold = 0; grht = 0; grmax = 0;
 reset_meters();
 update();
 
@@ -188,6 +190,10 @@ spl0 = o0; spl1 = o1;
 
 // ----- meters -----
 grnow = -20 * log10(max(g, 0.000001)); grblk = max(grblk, grnow);
+grnow >= grhold ? ( grhold = grnow; grht = 0; ) : (            // v1.1 : crete maintenue 3 s puis 6 dB/s
+  grht += 1; grht > 3 * srate ? grhold = max(grnow, grhold - 6 / srate);
+);
+grmax = max(grmax, grnow);
 pi0 = max(abs(XR0[(n - LAT) & XM]) * gin, pi0 * PPMF); pi1 = max(abs(XR1[(n - LAT) & XM]) * gin, pi1 * PPMF);
 pk0 = max(abs(o0), pk0 * PPMF); pk1 = max(abs(o1), pk1 * PPMF);
 OR0[n & XM] = o0; OR1[n & XM] = o1;
@@ -375,9 +381,11 @@ setc(0.86, 0.66, 0.30, 1); L(mx0 + 144, my(slider2), mx0 + 176, my(slider2));
 grd = grnow;
 setc(0.09, 0.10, 0.11, 1); R(mx0 + 84, mtop, 16, mbot - mtop);
 setc(0.86, 0.66, 0.30, 1); R(mx0 + 84, mtop, 16, clamp(grd / 12, 0, 1) * (mbot - mtop));
+grhold > 0.05 ? ( setc(1, 1, 1, 0.95); R(mx0 + 82, mtop + clamp(grhold / 12, 0, 1) * (mbot - mtop) - 1, 20, 2); );   // v1.1 : repere de crete
 v = 0; loop(5, yy = mtop + v / 12 * (mbot - mtop); setc(0.52, 0.55, 0.58, 1); sprintf(#gv, "%d", v); text_c(mx0 + 102, yy - 6, 20, #gv); v += 3;);
 gfx_setfont(1); setc(0.86, 0.66, 0.30, 1);
-sprintf(#gn, "%.1f", grd); text_c(mx0 + 72, mbot + 8, 40, #gn);
+sprintf(#gn, "%.1f", grhold); text_c(mx0 + 72, mbot + 8, 40, #gn);   // v1.1 : valeur maintenue
+gfx_setfont(2); setc(0.85, 0.85, 0.85, 1); sprintf(#gx, "max %.1f", grmax); text_c(mx0 + 62, mbot + 24, 60, #gx); gfx_setfont(1);
 pod = 20 * log10(max(pk0, pk1) + TINY); pod < -99 ? #po = "-inf" : sprintf(#po, "%.1f", pod); text_c(mx0 + 138, mbot + 8, 50, #po);
 pid = 20 * log10(max(pi0, pi1) + TINY); pid < -99 ? #pi = "-inf" : sprintf(#pi, "%.1f", pid); text_c(mx0 + 4, mbot + 8, 50, #pi);
 

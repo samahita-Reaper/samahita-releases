@@ -1,4 +1,4 @@
-<REAPER_PROJECT 0.1 "7.86/macOS-arm64" 1795432702 0
+<REAPER_PROJECT 0.1 "7.86/macOS-arm64" 1796653604 0
   <NOTES 0 2
   >
   RIPPLE 0 0
@@ -88,7 +88,7 @@
     DOCKED 0
     BYPASS 0 0 0
     <JS analysis/loudness_meter ""
-      4 0 0 2 1 1 1 0 -12 -6 1 0 0 1.8 0 0 - - - - - - - - - - - - - -302.475647 -460.575893 -302.151936 -460.788421 -460.176777 -100 0 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+      4 0 0 2 1 1 1 0 -12 -6 1 0 0 1.8 0 0 - - - - - - - - - - - - - -150 -100 -100 -100 -100 -100 0 - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     >
     MULTIFXLINK 0
     FLOATPOS 228 114 554 477
@@ -196,13 +196,13 @@
     MIDIOUT -1 -1
     MAINSEND 1 0
     <FXCHAIN
-      WNDRECT 196 199 799 424
+      WNDRECT 196 177 807 446
       SHOW 0
-      LASTSEL 3
+      LASTSEL 2
       DOCKED 0
       BYPASS 1 0 0
       <JS "Mouth De-click Delta v3/mouth_declick_v3.jsfx" "Mouth De-click D"
-        5.5 0.6 0.8 30 0 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - 
+        5.5 0.6 0.8 30 0 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
       >
       MULTIFXLINK 0
       FLOATPOS 0 0 0 0
@@ -239,14 +239,24 @@
       FXID {0B407CC3-3CCD-6448-8EF2-A8A832EBCC76}
       WAK 0 0
       BYPASS 0 0 0
-      <VST "VST: ReaComp (Cockos)" reacomp.vst.dylib 0 Compresor 1919247213<5653547265636D726561636F6D700000> ""
+      <VST "VST: ReaComp (Cockos)" reacomp.vst.dylib 0 "Comp A - Peaks" 1919247213<5653547265636D726561636F6D700000> ""
         bWNlcu9e7f4EAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAACAAAAAQAAAAAAAAACAAAAAAAAAFwAAAAAAAAAAAAQAA==
-        776t3g3wrd4+PlI9ED74PKabxDvSWu88AAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAGd0LD8AAAAAzcxMPQAAAAAAAIA/AAAAAAAAgD4AAAAAAAAAAAAAAAA=
+        776t3g3wrd6y+qA+JdT3PCWXfzs4+EI8AAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAnNEHMwAAgD8AAAAAAAAAALy7+z0AAAAAAAAAAAAAgD4AAAAAAAAAAAAAAAA=
         AAAQAAAA
       >
       MULTIFXLINK 0
       FLOATPOS 0 0 0 0
-      FXID {67A6575D-16A5-FE40-B912-56BCD91F4D90}
+      FXID {7253E35C-0D2C-9941-8D9F-7BC48325A087}
+      WAK 0 0
+      BYPASS 0 0 0
+      <VST "VST: ReaComp (Cockos)" reacomp.vst.dylib 0 "Comp B - Leveling" 1919247213<5653547265636D726561636F6D700000> ""
+        bWNlcu9e7f4EAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAACAAAAAQAAAAAAAAACAAAAAAAAAFwAAAAAAAAAAAAQAA==
+        776t3g3wrd4Ce7U9O2p3PLhAgjwvbiM9AAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAnNEHMwAAgD8AAAAARIvMPpqZqT4AAAAAAAAAAAAAgD4AAAAAAAAAAAAAAAA=
+        AAAQAAAA
+      >
+      MULTIFXLINK 0
+      FLOATPOS 0 0 0 0
+      FXID {CFAF4093-BB28-F747-A38A-832557902DBB}
       WAK 0 0
       BYPASS 0 0 0
       <JS "De-esser Delta/deesser_delta.jsfx" "De-esser D"
@@ -279,18 +289,8 @@
       FXID {4797A932-5860-484F-83C4-2A5CCEA04459}
       WAK 0 0
       BYPASS 0 0 0
-      <VST "VST: ReaComp (Cockos)" reacomp.vst.dylib 0 "Dub peak compressor" 1919247213<5653547265636D726561636F6D700000> ""
-        bWNlcu9e7f4EAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAACAAAAAQAAAAAAAAACAAAAAAAAAFwAAAAAAAAAAAAQAA==
-        776t3g3wrd6b6KE+ED74PKabxDtvEoM8AAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAnNEHMwAAgD8AAAAAAACgLAAAgD4AAAAAAAAAAAAAgD4AAAAAAAAAAAAAAAA=
-        AAAQAAAA
-      >
-      MULTIFXLINK 0
-      FLOATPOS 0 0 0 0
-      FXID {A227C3BB-14EC-41BD-B5F4-790E310DCA19}
-      WAK 0 0
-      BYPASS 0 0 0
       <JS "Loudness Limiter Delta/loudness_limiter.jsfx" ""
-        5 -1.5 -15 0 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+        9 -1.5 -15 0 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
       >
       MULTIFXLINK 0
       FLOATPOS 0 0 0 0

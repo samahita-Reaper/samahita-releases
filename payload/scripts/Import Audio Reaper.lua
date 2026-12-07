@@ -85,6 +85,21 @@ local SEPARATION_MODEL = "A"   -- htdemucs_ft vocals (the user's choice)
 -- Mode chaine (autosync_chain.lua, Shift+Ctrl+G, 16/11/2026) : demande dans l'ExtState
 -- "AutoSync_chain"/"import_request" ("id|session ou audio|stems ou nostems"). Les messages sont alors
 -- gardes pour le compte rendu "AutoSync_chain"/"import_report" ("id|ok ou error|message").
+-- 05/12  : dans la chaine Shift+Ctrl+G, pas de fenetre : le texte que ce script affichait part dans la
+-- fenetre de la chaine (ExtState AutoSync_chain/progress). gfx remplace par une fenetre invisible (la boucle continue).
+local function chain_quiet()
+  local txt = {}
+  gfx = setmetatable({
+    w = 480, h = 170, x = 0, y = 0,
+    init = function() end, quit = function() end, getchar = function() return 0 end, showmenu = function() return 0 end,
+    measurestr = function() return 0, 0 end,
+    drawstr = function(s) s = tostring(s or ""); if s:find("%S") then txt[#txt + 1] = s end end,
+    update = function()
+      if #txt > 0 then reaper.SetExtState("AutoSync_chain", "progress", "Import: " .. table.concat(txt, " - "), false) end
+      txt = {}
+    end,
+  }, { __index = function() return function() end end })
+end
 local CHI = nil
 local function chain_import_report(status, text)
   if not CHI or CHI.done then return end
@@ -234,8 +249,28 @@ end
 -- Mot (separe par espace, _ ou parentheses) : "2m10", "2m10s", "1h02m10", "1h02m10s", "130s",
 -- "01-23" / "01.23" (min-s), "00-01-23" / "00.01.23" (h-min-s). Le dernier trouve compte.
 -- Une date "2025-03-12" n'est pas un temps (premier nombre de 4 chiffres). Renvoie des secondes ou nil.
+-- Format "T" (05/12) : T00:01:23.456 -> heures, minutes, secondes, millisecondes facultatives ; separateurs
+-- ":" "-" "." "_" (":" est interdit dans un nom de fichier Windows : T00-01-23.456, T00.01.23.456, T00_01_23_456).
+-- "T" en debut de mot (pas apres une lettre). Le dernier trouve compte ; passe avant les autres formats.
+local function t_code(stem)
+  local found, init = nil, 1
+  while true do
+    local s, e, h, m, sec = stem:find("[Tt](%d%d?)[:%-%._](%d%d)[:%-%._](%d%d)", init)
+    if not s then break end
+    local prev = s > 1 and stem:sub(s - 1, s - 1) or ""
+    if not prev:match("%a") and tonumber(m) < 60 and tonumber(sec) < 60 then
+      local ms = stem:sub(e + 1):match("^[%.,_](%d%d?%d?)%f[%D]")
+      found = tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(sec) + (ms and tonumber(ms) / 10 ^ #ms or 0)
+    end
+    init = e + 1
+  end
+  return found
+end
+
 local function time_in_name(filename)
   local stem = filename:gsub("%.[^.]*$", "")
+  local tc = t_code(stem)
+  if tc then return tc end
   local found
   for tok in stem:gmatch("[^%s_%(%)%[%]]+") do
     local t = tok:lower()
@@ -1893,6 +1928,7 @@ do
     local id, dub, stems, rel, vrel = req:match("^([^|]*)|([^|]*)|?([^|]*)|?([^|]*)|?(.*)$")
     if id then CHI = { id = id, dub = dub, stems = stems, lines = {}, session_rel = (rel ~= "" and rel or nil),
                        video_rel = (vrel ~= "" and vrel or nil) } end
+    if CHI then chain_quiet() end
   end
 end
 if CHI then

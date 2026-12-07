@@ -22,6 +22,21 @@ local r = reaper
 -- ── helpers (miroir de autosync_srt_V2.lua) ─────────────────
 -- Mode chaine (Shift+Ctrl+G) : demande "id|caracteres|langue" dans AutoSync_chain/subs_request.
 -- Pas de question ni de fenetre de message : compte rendu dans subs_report ("id|ok|texte" / "id|error|texte").
+-- 05/12  : dans la chaine Shift+Ctrl+G, pas de fenetre : le texte que ce script affichait part dans la
+-- fenetre de la chaine (ExtState AutoSync_chain/progress). gfx remplace par une fenetre invisible (la boucle continue).
+local function chain_quiet()
+  local txt = {}
+  gfx = setmetatable({
+    w = 480, h = 170, x = 0, y = 0,
+    init = function() end, quit = function() end, getchar = function() return 0 end, showmenu = function() return 0 end,
+    measurestr = function() return 0, 0 end,
+    drawstr = function(s) s = tostring(s or ""); if s:find("%S") then txt[#txt + 1] = s end end,
+    update = function()
+      if #txt > 0 then reaper.SetExtState("AutoSync_chain", "progress", "Subtitles: " .. table.concat(txt, " - "), false) end
+      txt = {}
+    end,
+  }, { __index = function() return function() end end })
+end
 local CHS = nil
 local function chain_report(status, text)
   if not CHS then return false end
@@ -187,7 +202,7 @@ local function main()
     if v ~= "" then
       r.DeleteExtState("AutoSync_chain", "subs_request", false)
       local id, ch, lg = v:match("^([^|]*)|([^|]*)|([^|]*)")
-      if id then CHS = { id = id, chars = tonumber(ch), lang = lg } end
+      if id then CHS = { id = id, chars = tonumber(ch), lang = lg }; chain_quiet() end
     end
   end
   local tr, tname = find_dub_track()
