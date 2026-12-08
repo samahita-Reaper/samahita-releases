@@ -950,7 +950,7 @@ local function frame()
       end
     elseif ImGui.Button(ctx, "Stop waiting", 120) then
       RUN.stopped = true
-      finish(false, "Stopped by you (a sync already started keeps going in the background).")
+      finish(false, "Stopped waiting. If the sync engine had started, it may still finish in the background.")
     end
   else
     -- Video anglaise pas evidente (26/11) : No stems = une seule video anglaise, prise telle quelle ;

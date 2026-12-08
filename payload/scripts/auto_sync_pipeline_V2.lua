@@ -1033,6 +1033,61 @@ local _poll_results_path = nil
 local _poll_dub_items   = nil
 local _poll_last_size   = 0
 local _poll_start_time  = 0
+-- (08/12) Sans log ni done apres ce delai, le moteur n'a pas demarre : on arrete d'attendre.
+-- (Le log est cree par la redirection des le lancement, avant meme le moteur.)
+local ENGINE_START_TIMEOUT = 30
+
+-- 08/12 : si la synchro echoue apres la preparation, la preparation est annulee (son bloc d'annulation)
+-- et les fichiers qu'elle a ecrits dans le dossier du projet sont effaces. Sinon une relance refait la
+-- preparation par-dessus la precedente (Dialogue deja coupe, "Dialogue -20" empile, un render par morceau).
+local PREP_UNDO_NAME = "Prepare tracks: normalize -20 LUFS + split + fades"
+local _prep_pending  = nil   -- { dirs = { [dossier] = { [fichier] = true } } } : etat avant la preparation
+local _python_launched = false
+
+local function prep_snapshot_dirs()
+  local dirs = {}
+  local _, pf = reaper.EnumProjects(-1, "")
+  local d1 = pf and pf:match("^(.*)[/\\][^/\\]+$")
+  local d2 = reaper.GetProjectPath("")
+  for _, d in ipairs({ d1 or "", d2 or "" }) do
+    if d ~= "" and not dirs[d] then
+      local set = {}
+      reaper.EnumerateFiles(d, -1)                     -- -1 : relire le dossier (pas de cache)
+      local i = 0
+      while true do
+        local f = reaper.EnumerateFiles(d, i)
+        if not f then break end
+        set[f] = true; i = i + 1
+      end
+      dirs[d] = set
+    end
+  end
+  return dirs
+end
+
+local function rollback_prep(reason)
+  local p = _prep_pending
+  _prep_pending = nil
+  if not p then return end
+  local sep = package.config:sub(1, 1)
+  if reaper.Undo_CanUndo2(0) ~= PREP_UNDO_NAME then
+    log("\n[PREP] not undone (" .. tostring(reason) .. "): the project was changed in the meantime.")
+    return
+  end
+  reaper.Undo_DoUndo2(0)
+  reaper.UpdateArrange()
+  local removed, left = 0, 0
+  local now_all = prep_snapshot_dirs()
+  for d, before in pairs(p.dirs) do
+    for f in pairs(now_all[d] or {}) do
+      if not before[f] and f:lower():match("%.wav$") then
+        if os.remove(d .. sep .. f) then removed = removed + 1 else left = left + 1 end
+      end
+    end
+  end
+  log(string.format("\n[PREP] undone (%s): tracks back as before this run ; %d file(s) written by the preparation deleted%s.",
+    tostring(reason), removed, left > 0 and (", " .. left .. " could not be deleted") or ""))
+end
 
 -- ═══════════════════════════════════════════════════════════
 -- EMBEDDED PREP + FINALIZE  (portés des briques validées :
@@ -1932,11 +1987,13 @@ local function on_python_done(success)
   local s0 = read_summary(_poll_results_path)
   local api_problem, api_blocking = detect_api_problem(_poll_log_path, s0 and s0.matched)
   if api_problem and api_blocking then
+    rollback_prep("API / key problem")
     reaper.ShowMessageBox(api_problem, "Auto Sync — API / key problem", 0)
     log("")
     log("[ERROR] API/key problem detected. Results were not applied.")
     return
   end
+  _prep_pending = nil   -- resultats appliques : la preparation est gardee
 
   reaper.ShowConsoleMsg("\n[STEP 3] Applying results to timeline...\n")
 
@@ -2067,6 +2124,7 @@ local function poll_python_log()
       if (exit_code == 0) and file_exists(_poll_results_path) then
         on_python_done(true)
       else
+        rollback_prep("engine failed")
         local python_log = read_file(_poll_log_path) or "(no output)"
         local short_log = python_log
         if #short_log > 800 then
@@ -2086,6 +2144,21 @@ local function poll_python_log()
       end
       return  -- stop polling
     end
+  end
+
+  -- (08/12) Moteur jamais demarre (ex. chemin que cmd.exe a coupe) : ni log ni done.
+  -- Avant, Samahita attendait sans fin a l'etape "matching LLM".
+  if os.time() - _poll_start_time >= ENGINE_START_TIMEOUT
+     and not file_exists(_poll_log_path) and not file_exists(_poll_done_path) then
+    reaper.ShowConsoleMsg("\n──── Engine did not start ────\n")
+    rollback_prep("engine did not start")
+    reaper.ShowMessageBox(
+      "The sync engine did not start: no log after " .. ENGINE_START_TIMEOUT .. " s.\n\n" ..
+      "Expected log:\n" .. tostring(_poll_log_path) .. "\n\n" ..
+      "Run Samahita - Update, then try again. If it still fails, rename the project\n" ..
+      "folder without special characters (& ^ % ! ( )) and send this message to support.",
+      "Samahita - Engine error", 0)
+    return  -- stop polling
   end
 
   -- Not done yet — schedule next poll
@@ -2418,9 +2491,12 @@ local function run_pipeline()
   -- ── PREP (normalize -20 LUFS + "Dialogue -20" + split silence) ──
   if PREP_ENABLED then
     log("\n[PREP] Normalisation -20 LUFS + \"Dialogue -20\" + split silence...")
+    local prep_snap = { dirs = prep_snapshot_dirs() }
     local ok_prep, sum_prep = run_prep()
+    _prep_pending = prep_snap
     for _, line in ipairs(sum_prep or {}) do log("  " .. line) end
     if not ok_prep then
+      rollback_prep("preparation failed")
       reaper.ShowMessageBox("Le prep a échoué :\n" .. ((sum_prep and sum_prep[1]) or "erreur inconnue"),
         "Auto Sync — Prep error", 0)
       return
@@ -2483,6 +2559,7 @@ local function run_pipeline()
       "Light mécanique terminé.\n\nÉcart moyen : %.3f s\nBlocs recollés (snap) : %d\nOffset final : %+d ms",
       mean_gap or 0, snapped, ALIGN_OFFSET_MS),
       "Light — Mécanique", 0)
+    _prep_pending = nil
     return
   end
 
@@ -2603,6 +2680,8 @@ local function run_pipeline()
 
   -- Delete old done marker
   os.remove(done_path)
+  -- (08/12) ...et l'ancien log : sinon il ferait croire que le moteur a demarre.
+  os.remove(log_path)
 
   local asr_info = "ASR: " .. ASR_PROVIDER
   if ASR_PROVIDER == "bhashini" then
@@ -2666,6 +2745,8 @@ local function run_pipeline()
   end
 
   -- Launch Python in background
+  _python_launched = true
+  _poll_start_time = os.time()
   os.execute(cmd)
 
   -- Start polling loop (runs via reaper.defer, non-blocking)
@@ -2795,7 +2876,9 @@ local function on_mode_chosen(modekey)
   if not show_mode_dialog()  then return end
   if not show_split_dialog() then return end
   save_settings()
+  _python_launched = false
   run_pipeline()
+  if not _python_launched then rollback_prep("stopped before the engine") end
 end
 
 -- Window 1 : Sync Gap (gfx maison)
@@ -3002,7 +3085,9 @@ local function ch_run()
   reaper.SetProjExtState(0, "AutoSync", "r8_done", "0")
   SPLIT_MIN_SILENCE = DEFAULT_MIN_SILENCE
   log("[CHAIN] mode " .. CH.mode .. ", language " .. DUB_LANGUAGE .. (AI_VOICE and ", AI voice" or ""))
+  _python_launched = false
   local ok, err = pcall(run_pipeline)
+  if not _python_launched then rollback_prep(ok and "stopped before the engine" or "exception") end
   if not ok then return ch_report("error", "exception: " .. tostring(err)) end
   if not _poll_done_path and not CH.done then
     ch_report("error", "Samahita stopped before starting the engine")

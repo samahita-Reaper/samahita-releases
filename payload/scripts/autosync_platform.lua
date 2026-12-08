@@ -100,9 +100,62 @@ function P.run_to_log(cmd, log)
   return os.execute("( " .. cmd .. ' ) > "' .. log .. '" 2>&1')
 end
 
+-- ---------- Windows : commande passée par un fichier .cmd ----------
+-- (08/12) Une ligne donnée à os.execute est lue par cmd.exe, puis relue par le cmd que
+-- lance start. Avec des guillemets imbriqués, un & ^ | < > ( ) dans un chemin
+-- (ex. « Nom & Nom ») coupait la commande : le moteur ne démarrait pas, sans
+-- log ni fichier done, et Samahita attendait sans fin.
+-- Ici la commande est écrite dans un .cmd : chaque ligne n'y est lue qu'une fois, et
+-- entre guillemets & ' ( ) ^ restent du texte. Seul % doit être doublé.
+-- Le .cmd s'efface lui-même à la fin ; ceux de plus d'un jour (jamais lancés) aussi.
+local function bat_escape(s) return (tostring(s or ""):gsub("%%", "%%%%")) end
+
+-- Dossier des .cmd : chemin sans caractère spécial ni accent (il est passé à start).
+local function wrapper_dir()
+  for _, d in ipairs({ P.join(P.autosync_dir(), "run"), os.getenv("TEMP") or "" }) do
+    if d ~= "" and not d:find('[%c&^|<>()%%!"]') and not d:find("[\128-\255]") then
+      reaper.RecursiveCreateDirectory(d, 0)
+      return d
+    end
+  end
+end
+
+local function purge_old_wrappers(dir)
+  local now, i, old = os.time(), 0, {}
+  while true do
+    local n = reaper.EnumerateFiles(dir, i); if not n then break end
+    local t = tonumber(n:match("^bg_(%d+)_.*%.cmd$"))
+    if t and now - t > 86400 then old[#old + 1] = n end
+    i = i + 1
+  end
+  for _, n in ipairs(old) do os.remove(P.join(dir, n)) end
+end
+
+local _wrapper_n = 0
+-- Écrit lines dans un .cmd ; retourne son chemin, ou nil (on garde alors l'ancienne ligne).
+-- keep_prompt : terminal interactif (cmd /k), l'invite reste visible.
+local function write_wrapper(lines, keep_prompt)
+  local dir = wrapper_dir(); if not dir then return nil end
+  purge_old_wrappers(dir)
+  _wrapper_n = _wrapper_n + 1
+  local path = P.join(dir, string.format("bg_%d_%d_%d.cmd", os.time(),
+    math.floor((reaper.time_precise() % 1) * 1e6), _wrapper_n))
+  local body = { "@echo off", "chcp 65001 >nul" }       -- UTF-8 : chemins avec accents
+  for _, l in ipairs(lines) do body[#body + 1] = l end
+  if keep_prompt then body[#body + 1] = "@echo on" end
+  body[#body + 1] = '(goto) 2>nul & del "%~f0"'          -- s'efface, après la dernière commande
+  local f = io.open(path, "wb"); if not f then return nil end
+  f:write(table.concat(body, "\r\n") .. "\r\n"); f:close()
+  return path
+end
+P._write_wrapper, P._bat_escape = write_wrapper, bat_escape   -- pour les tests
+
 -- Arrière-plan, sans fenêtre ; rend la main aussitôt.
 function P.run_bg(cmd)
-  if P.IS_WIN then os.execute('start "" /b cmd /c "' .. cmd .. '"')
+  if P.IS_WIN then
+    local w = write_wrapper({ bat_escape(cmd) })
+    if w then os.execute('start "" /b cmd /c "' .. w .. '"')
+    else os.execute('start "" /b cmd /c "' .. cmd .. '"') end
   else os.execute(cmd .. " >/dev/null 2>&1 &") end
 end
 
@@ -114,8 +167,19 @@ function P.bg_command(cmd, env, log, done)
   for k, v in pairs(env or {}) do if v and v ~= "" then names[#names + 1] = k end end
   table.sort(names)
   if P.IS_WIN then
+    -- (08/12) Fichier .cmd (voir write_wrapper) : un & dans un chemin ne coupe plus rien.
+    -- Les clés d'API n'apparaissent plus non plus dans la ligne de commande du processus.
+    -- PYTHONUTF8 / PYTHONIOENCODING : la sortie redirigee (> log 2>&1) est en cp1252 sous Windows et plante
+    -- sur les caracteres non latins (coche, tirets, accents) -> UTF-8 force pour le moteur et les scripts Python.
+    local lines = { 'set "PYTHONUNBUFFERED=1"', 'set "PYTHONUTF8=1"', 'set "PYTHONIOENCODING=utf-8"' }
+    for _, k in ipairs(names) do lines[#lines + 1] = string.format('set "%s=%s"', k, bat_escape(env[k])) end
+    lines[#lines + 1] = string.format('%s > "%s" 2>&1', bat_escape(cmd), bat_escape(log))
+    lines[#lines + 1] = string.format('echo %%ERRORLEVEL%% > "%s"', bat_escape(done))
+    local w = write_wrapper(lines)
+    if w then return string.format('start "" /b cmd /c "%s"', w) end
+    -- Repli (dossier .cmd introuvable) : ancienne ligne, sûre seulement sans & dans les chemins.
     -- cmd.exe : set "VAR=val"& ; & comme séparateur ; %ERRORLEVEL% ; start "" /b = sans fenêtre
-    local sets = 'set "PYTHONUNBUFFERED=1"&'
+    local sets = 'set "PYTHONUNBUFFERED=1"&set "PYTHONUTF8=1"&set "PYTHONIOENCODING=utf-8"&'
     for _, k in ipairs(names) do sets = sets .. string.format('set "%s=%s"&', k, env[k]) end
     return string.format('start "" /b cmd /c "%s%s > "%s" 2>&1 & echo %%ERRORLEVEL%% > "%s""', sets, cmd, log, done)
   end
@@ -131,7 +195,9 @@ end
 -- Terminal visible qui exécute cmd (installation de modules, etc.).
 function P.open_terminal(cmd, title)
   if P.IS_WIN then
-    os.execute('start "' .. (title or "Samahita") .. '" cmd /k "' .. cmd .. '"')
+    local w = write_wrapper({ bat_escape(cmd) }, true)
+    if w then os.execute('start "' .. (title or "Samahita") .. '" cmd /k "' .. w .. '"')
+    else os.execute('start "' .. (title or "Samahita") .. '" cmd /k "' .. cmd .. '"') end
   else
     local esc = cmd:gsub("\\", "\\\\"):gsub('"', '\\"')
     os.execute("osascript -e 'tell application \"Terminal\" to do script \"" .. esc ..
