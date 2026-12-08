@@ -1094,7 +1094,29 @@ local function default_wrap(tr)
   return wrap_for_name(p and p.name)
 end
 
+-- 08/12 : le preset affiche = celui choisi dans Shift+Ctrl+G (MoM / Reels / YouTube). D'abord le preset
+-- note sur la piste par la pose des sous-titres (P_EXT:AutoSync_subtitle_preset), sinon le format choisi
+-- dans la fenetre G pour ce projet. Le style de la piste n'est pas touche : seule la liste se place.
+local CHAIN_PRESET = { "MoM", "Reels 9:16", "YouTube 16:9" }     -- ordre des FORMATS de autosync_chain.lua
+local function preset_from_chain(tr)
+  local name
+  if tr then
+    local _, p = r.GetSetMediaTrackInfo_String(tr, "P_EXT:AutoSync_subtitle_preset", "", false)
+    if p and p ~= "" then name = p end
+  end
+  if not name then
+    local ok, v = r.GetProjExtState(0, "AutoSync_chain", "choices")
+    local f = ok == 1 and tonumber((v or ""):match("^(%d+)|")) or nil
+    name = f and CHAIN_PRESET[f]
+  end
+  if not name or not presets then return end
+  for i, x in ipairs(presets) do
+    if x.name == name then S.preset_idx = i; return end
+  end
+end
+
 local function on_target_changed()
+  preset_from_chain(S.tr)
   S.fx = find_fx(S.tr)
   if S.fx < 0 then return end
   local _, chunk = r.GetTrackStateChunk(S.tr, "", false)

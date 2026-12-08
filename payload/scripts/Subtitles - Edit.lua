@@ -60,6 +60,7 @@ end
 if not FONTS[font_i] then font_i = 3 end
 local caret = ImGui.CreateFunctionFromEEL("pos = CursorPos; s0 = SelectionStart; s1 = SelectionEnd;")
 ImGui.Attach(ctx, caret)   -- (23/11) sinon detruite par ReaImGui quand la zone de texte n'est pas affichee (piste Titles vide)
+local IS_MAC = (r.GetOS() or ""):find("OSX") or (r.GetOS() or ""):find("mac")
 local st = { which = 1, scope = 1, item = nil, buf = "", gen = 0, msg = "", msg_ok = true, data = nil, data_key = nil, style = nil, focus = false }
 
 -- ── piste et items ────────────────────────────────────────────
@@ -477,9 +478,33 @@ local function frame()
   local x = list[k]
   -- Texte change hors de la fenetre (Cmd+Z, autre outil) : on reprend celui de l'item, sinon
   -- l'ancien texte de la fenetre serait reecrit dessus (perte de la 2e ligne apres annulation d'une coupe, 19/11).
-  if x.text ~= st.last and not st.active then
+  if (x.text ~= st.last or st.reload) and not st.active then
     st.buf, st.last = x.text, x.text
     st.gen = st.gen + 1
+    st.reload = nil
+  end
+
+  -- 08/12 : Cmd+Z / Cmd+Shift+Z (Ctrl sur PC) dans la fenetre = annuler / refaire de REAPER, sans cliquer
+  -- d'abord dans REAPER. Exception : frappe en cours pas encore enregistree -> l'annulation de la zone de
+  -- texte (ImGui) garde la main. Apres l'annulation, le texte est relu sur l'item (rien n'est reecrit dessus).
+  if ImGui.IsWindowFocused(ctx, ImGui.FocusedFlags_RootAndChildWindows) and ImGui.IsKeyPressed(ctx, ImGui.Key_Z, false)
+     and not ImGui.IsKeyDown(ctx, ImGui.Mod_Alt) and not (st.active and st.buf ~= st.last) then
+    local cmd = ImGui.IsKeyDown(ctx, ImGui.Mod_Ctrl) or (IS_MAC and ImGui.IsKeyDown(ctx, ImGui.Mod_Super))
+    if cmd then
+      local redo = ImGui.IsKeyDown(ctx, ImGui.Mod_Shift)
+      local what = redo and r.Undo_CanRedo2(0) or r.Undo_CanUndo2(0)
+      if what then
+        if redo then r.Undo_DoRedo2(0) else r.Undo_DoUndo2(0) end
+        say(true, (redo and "Redo: " or "Undo: ") .. what)
+      else
+        say(false, redo and "Nothing to redo." or "Nothing to undo.")
+      end
+      st.active, st.reload = false, true
+      st.last = st.buf                 -- jamais d'enregistrement du texte de la fenetre par-dessus l'annulation
+      st.gen = st.gen + 1              -- la zone de texte perd le focus et sera relue
+      r.UpdateArrange()
+      return
+    end
   end
 
   -- Shift+Gauche / Shift+Droite (lus avant la zone de texte : selection de l'image precedente)
