@@ -37,9 +37,14 @@ local GLOBAL = { key="Shift+Ctrl+G", name="Global Process",
 local PAGES = {
   { tab="1  Global + tools", global=true, sections={
     { title="EDITING TOOLS", col=C.work, rows={
+      {"S",              "Split",          "Splits the selected items at the edit cursor, with a crossfade"},
+      {"A",              "Join",           "Selected items end to end, 50 ms crossfade (crossfaded items = one block)"},
       {"Q",              "Move",           "Aligns the item under the mouse on the selected item"},
       {"Shift+Q",        "Split track",    "Shows / hides the muted \"Dialogue split\" track"},
       {"Shift+O",        "Offset",         "Shifts all Dub items by N ms (+ later, - earlier)"},
+      {ALT.."+drag edge", "Speed",         "Drag an item edge with "..ALT.." held: changes its speed"},
+    }},
+    { title="MIX TOOLS", col=C.mix, rows={
       {"Shift+C",        "Compare",        "English video (solo, 0 dB) <-> my mix (no solo, Video at -inf)"},
     }},
     { title="SUBTITLES TOOLS", col=C.sub, rows={
@@ -69,7 +74,7 @@ local PAGES = {
 local page = tonumber(reaper.GetExtState("AutoSync_shortcuts", "page")) or 1
 if not PAGES[page] then page = 1 end
 
-local W, H = 840, 640
+local W, H = 840, 720
 gfx.init("Samahita - Shortcuts", W, H, 0, 200, 150)
 gfx.ext_retina = 1
 
