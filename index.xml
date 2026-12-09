@@ -54,8 +54,6 @@ ReaPack downloads the files; the action "Samahita - Update" installs them
         <source platform="darwin-arm64" file="payload/bin/ffmpeg" hash="1220bc18dd239c4e699e080f0d92d3707004a160da54e12f8d4946e4145080143d40">https://github.com/samahita-Reaper/samahita-releases/releases/download/v4.0.9/mac-arm64-ffmpeg</source>
         <source platform="darwin-arm64" file="payload/bin/ffprobe" hash="12209f0f5582b5d59c26279309b71fa8d7e2cec23910a2dfb0212e6724f2e18a521d">https://github.com/samahita-Reaper/samahita-releases/releases/download/v4.0.9/mac-arm64-ffprobe</source>
         <source platform="darwin-arm64" file="payload/bin/autosync-separation.zip" hash="12204e82bb9c7a05d81429fcc267c28ed9f7c5e97d14e24cad7b63e1c001402094e0">https://github.com/samahita-Reaper/samahita-releases/releases/download/v4.0.9/mac-arm64-autosync-separation.zip</source>
-        <source platform="win64" file="payload/bin/ffmpeg.exe" hash="1220ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07">https://github.com/samahita-Reaper/samahita-releases/releases/download/v4.0.9/win64-ffmpeg.exe</source>
-        <source platform="win64" file="payload/bin/ffprobe.exe" hash="1220df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08">https://github.com/samahita-Reaper/samahita-releases/releases/download/v4.0.9/win64-ffprobe.exe</source>
       </version>
     </reapack>
   </category>
