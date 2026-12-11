@@ -225,7 +225,7 @@ local function progress_ui(ctx)
     local bx, by, bw, bh = (w - 116) * sc, 110 * sc, 100 * sc, 26 * sc
     gfx.set(0.20, 0.22, 0.24); gfx.rect(bx, by, bw, bh, 1)
     gfx.set(0.88, 0.85, 0.78); gfx.x, gfx.y = bx + 22 * sc, by + 6 * sc; gfx.drawstr("Annuler")
-    local down = gfx.mouse_cap & 1 == 1
+    local down = math.floor(tonumber(gfx.mouse_cap) or 0) & 1 == 1   -- 11/12 : gfx remplace dans la chaine
     if down and not mouse_was_down and gfx.mouse_x >= bx and gfx.mouse_x <= bx + bw and gfx.mouse_y >= by and gfx.mouse_y <= by + bh then
       local f = io.open(ctx.cancel, "w"); if f then f:write("1"); f:close() end
     end

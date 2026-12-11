@@ -91,6 +91,8 @@ local function chain_quiet()
   local txt = {}
   gfx = setmetatable({
     w = 480, h = 170, x = 0, y = 0,
+    -- 11/12 : valeurs lues par d'autres fenetres (ex. progression de la separation) : des nombres, pas des fonctions
+    mouse_cap = 0, mouse_x = 0, mouse_y = 0, mouse_wheel = 0, mouse_hwheel = 0, texth = 0,
     init = function() end, quit = function() end, getchar = function() return 0 end, showmenu = function() return 0 end,
     measurestr = function() return 0, 0 end,
     drawstr = function(s) s = tostring(s or ""); if s:find("%S") then txt[#txt + 1] = s end end,
