@@ -924,6 +924,10 @@ local function build_dialogue_from_video(dialogue_track, video_items)
     local ni = reaper.AddMediaItemToTrack(dialogue_track)
     local _, chunk = reaper.GetItemStateChunk(item, "", false)
     if chunk and chunk ~= "" then
+      -- 12/12 : sans les identifiants (IGUID / GUID) de l'original, REAPER en donne de nouveaux.
+      -- Avant, la copie gardait le GUID de la video : a la fin de la separation, l'item cherche par
+      -- ce GUID etait la VIDEO (piste Video, avant Dialogue), qui etait supprimee.
+      chunk = chunk:gsub("\n%s*IGUID [^\n]*", ""):gsub("\n%s*GUID [^\n]*", "")
       reaper.SetItemStateChunk(ni, chunk, false)
       copies[#copies + 1] = ni
     end
@@ -1208,8 +1212,13 @@ local function place_separation(lib, jobs, model)
 
   local voice_items = {}
   for _, job in ipairs(jobs) do
-    local full = lib.find_item(job.item_guid)
-    if full then reaper.DeleteTrackMediaItem(reaper.GetMediaItem_Track(full), full) end
+    -- 12/12 : item cherche sur la piste Dialogue seulement (jamais la video, meme si un GUID etait en double)
+    local full
+    for k = 0, reaper.CountTrackMediaItems(dialogue_track) - 1 do
+      local it = reaper.GetTrackMediaItem(dialogue_track, k)
+      if select(2, reaper.GetSetMediaItemInfo_String(it, "GUID", "", false)) == job.item_guid then full = it; break end
+    end
+    if full then reaper.DeleteTrackMediaItem(dialogue_track, full) end
     voice_items[#voice_items + 1] = lib.add_item(dialogue_track, job, job.out_voice, "voice")
     lib.add_item(music_track, job, job.out_bg, "music")
   end
