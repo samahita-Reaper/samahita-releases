@@ -107,6 +107,9 @@ local function chain_import_report(status, text)
   if not CHI or CHI.done then return end
   CHI.done = true
   local all = table.concat(CHI.lines, " / ") .. (text and text ~= "" and (" / " .. text) or "")
+  -- 14/12 : session a plusieurs pistes = arret de la chaine ; la phrase lue par la chaine est mise en TETE
+  -- (le rapport est coupe a 1500 caracteres : en fin de liste, elle pouvait disparaitre)
+  if CHI.session_multi then all = CHI.session_multi .. " track(s) imported from session / " .. all end
   reaper.SetExtState("AutoSync_chain", "import_report",
     CHI.id .. "|" .. status .. "|" .. all:gsub("[\r\n|]+", " "):sub(1, 1500), false)
 end
@@ -1733,6 +1736,7 @@ local function main()
 
   elseif #rpp_chunks > 1 then
     local inserted_tracks = insert_track_chunks(rpp_chunks)
+    if CHI then CHI.session_multi = #inserted_tracks end
     warnings[#warnings + 1] = string.format(
       "%d track(s) imported from session %s (below the existing tracks).",
       #inserted_tracks, rpp_label or "?")
