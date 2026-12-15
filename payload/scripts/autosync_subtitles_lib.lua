@@ -847,9 +847,9 @@ function M.plan_track(proj)
 end
 function M.video_to_plan(proj)
   proj = proj or 0
-  -- chaine en "No stems" (26/11) : la seule video anglaise reste sur la piste Video, pas de video plan
+  -- chaine : "je n'en ai pas" choisi dans la fenetre -> la video anglaise reste seule (15/12 : plus lie au No stems)
   local okn, ns = reaper.GetProjExtState(proj, "AutoSync_chain", "no_plan_swap")
-  if okn == 1 and ns == "1" then return "Video: No stems, the English video stays on the Video track" end
+  if okn == 1 and ns == "1" then return "Video: no editing video chosen, the English video stays on the Video track" end
   local _, fn = reaper.EnumProjects(-1, "")
   local dir = fn and fn:match("(.+)[/\\]")
   local tr

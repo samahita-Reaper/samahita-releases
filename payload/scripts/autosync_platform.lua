@@ -1,5 +1,5 @@
 -- autosync_platform.lua — tout ce qui dépend du système, en un seul endroit.
--- Mac ARM (macOS-arm64), Mac Intel (OSX64) et Windows (Win64/Win32), une seule branche.
+-- Mac ARM (macOS-arm64), Mac Intel (OSX64), Windows (Win64/Win32) et Linux (linux-x86_64, 14/12).
 --
 -- Chargement depuis un script placé dans le même dossier :
 --   local SCRIPT_DIR = ({reaper.get_action_context()})[2]:match("^(.*[\\/])") or ""
@@ -16,11 +16,12 @@ function P.detect()
   local lo = os_name:lower()
   local is_win = lo:find("^win") ~= nil
   local is_mac = lo:find("osx") ~= nil or lo:find("macos") ~= nil
+  local is_linux = lo:find("linux") ~= nil
   local arch = "x64"
   if lo:find("arm64") or lo:find("aarch64") then arch = "arm64"
   elseif lo:find("32") then arch = "x86" end
   return {
-    os = os_name, is_win = is_win, is_mac = is_mac, arch = arch,
+    os = os_name, is_win = is_win, is_mac = is_mac, is_linux = is_linux, arch = arch,
     sep = is_win and "\\" or "/",
     exe = is_win and ".exe" or "",
   }
@@ -28,7 +29,7 @@ end
 
 local I = P.detect()
 P.OS, P.ARCH = I.os, I.arch
-P.IS_WIN, P.IS_MAC = I.is_win, I.is_mac
+P.IS_WIN, P.IS_MAC, P.IS_LINUX = I.is_win, I.is_mac, I.is_linux
 P.SEP, P.EXE = I.sep, I.exe
 
 -- ---------- chemins ----------
@@ -49,6 +50,8 @@ function P.file_exists(p)
 end
 
 function P.quote(s) return '"' .. s .. '"' end
+-- guillemets simples du shell (Mac / Linux)
+local function shq(str) return "'" .. tostring(str or ""):gsub("'", "'\\''") .. "'" end
 
 -- <REAPER>/AutoSync : réglages, moteurs et ffmpeg livrés par l'installateur
 function P.autosync_dir()
@@ -198,6 +201,12 @@ function P.open_terminal(cmd, title)
     local w = write_wrapper({ bat_escape(cmd) }, true)
     if w then os.execute('start "' .. (title or "Samahita") .. '" cmd /k "' .. w .. '"')
     else os.execute('start "' .. (title or "Samahita") .. '" cmd /k "' .. cmd .. '"') end
+  elseif P.IS_LINUX then
+    -- 14/12 : terminal du bureau (x-terminal-emulator sous Debian), sinon gnome-terminal / xterm ;
+    -- la fenetre reste ouverte a la fin (exec bash)
+    local inner = "printf '\\033]0;%s\\007' " .. shq(title or "Samahita") .. "; " .. cmd .. "; exec bash"
+    os.execute("( x-terminal-emulator -e bash -c " .. shq(inner) .. " || gnome-terminal -- bash -c " .. shq(inner) ..
+               " || xterm -e bash -c " .. shq(inner) .. " ) >/dev/null 2>&1 &")
   else
     local esc = cmd:gsub("\\", "\\\\"):gsub('"', '\\"')
     os.execute("osascript -e 'tell application \"Terminal\" to do script \"" .. esc ..
@@ -209,6 +218,7 @@ end
 function P.open_folder(p)
   if reaper.CF_ShellExecute then reaper.CF_ShellExecute(p)
   elseif P.IS_WIN then os.execute('explorer "' .. p .. '"')
+  elseif P.IS_LINUX then os.execute("xdg-open " .. shq(p) .. " >/dev/null 2>&1 &")
   else os.execute('open "' .. p .. '"') end
 end
 
@@ -275,7 +285,6 @@ end
 -- Mac : Trousseau (service "AutoSync Reaper"). Windows : DPAPI, fichiers chiffrés
 -- <REAPER>\AutoSync\secrets\<compte>.txt (écrits par autosync_settings.lua).
 -- Les valeurs passent à PowerShell par fichiers temporaires, jamais en argument.
-local function shq(str) return "'" .. tostring(str or ""):gsub("'", "'\\''") .. "'" end
 local function ps_lit(str) return "'" .. tostring(str or ""):gsub("'", "''") .. "'" end
 local function write_all(path, data)
   local f = io.open(path, "wb"); if not f then return false end
@@ -293,7 +302,17 @@ local function run_ps_file(ps1)
   return out
 end
 
+-- Linux (14/12) : pas de Trousseau commun a tous les bureaux ni sur un serveur -> un fichier par cle,
+-- <REAPER>/AutoSync/secrets/<compte>.key, lisible par le seul utilisateur (chmod 600). La valeur est
+-- ecrite par Lua, jamais passee en argument d'une commande.
+local function linux_key_path(account) return P.join(secrets_dir(), account .. ".key") end
+
 function P.secret_get(account)
+  if P.IS_LINUX then
+    local f = io.open(linux_key_path(account), "rb"); if not f then return "" end
+    local v = f:read("*a") or ""; f:close()
+    return (v:gsub("%s+$", ""))
+  end
   if not P.IS_WIN then
     local fh = io.popen("security find-generic-password -s 'AutoSync Reaper' -a " .. shq(account) .. " -w 2>/dev/null")
     if not fh then return "" end
@@ -317,6 +336,13 @@ function P.secret_get(account)
 end
 
 function P.secret_set(account, value)
+  if P.IS_LINUX then
+    local path = linux_key_path(account)
+    os.execute("umask 077 && : > " .. shq(path) .. " && chmod 600 " .. shq(path))
+    if not write_all(path, value) then return false end
+    os.execute("chmod 600 " .. shq(path))
+    return true
+  end
   if not P.IS_WIN then
     os.execute("security add-generic-password -s 'AutoSync Reaper' -a " .. shq(account) ..
                " -w " .. shq(value) .. " -U 2>/dev/null")
@@ -340,7 +366,7 @@ function P.secret_set(account, value)
 end
 
 -- Nom du coffre affiché à l'utilisateur.
-P.SECRET_STORE = P.IS_WIN and "encrypted store (Windows DPAPI)" or "Keychain"
+P.SECRET_STORE = P.IS_WIN and "encrypted store (Windows DPAPI)" or P.IS_LINUX and "private files (AutoSync/secrets, chmod 600)" or "Keychain"
 
 -- ---------- polices du système ----------
 function P.font_dirs()
@@ -349,13 +375,30 @@ function P.font_dirs()
     local la = os.getenv("LOCALAPPDATA"); if la then dirs[#dirs + 1] = P.join(la, "Microsoft", "Windows", "Fonts") end
     return dirs
   end
+  if P.IS_LINUX then
+    -- polices rangees en sous-dossiers (ex. /usr/share/fonts/truetype/dejavu) : 3 niveaux parcourus
+    local dirs, h = {}, os.getenv("HOME")
+    local roots = { "/usr/share/fonts", "/usr/local/share/fonts" }
+    if h then roots[#roots + 1] = h .. "/.local/share/fonts"; roots[#roots + 1] = h .. "/.fonts" end
+    local function walk(d, depth)
+      dirs[#dirs + 1] = d
+      if depth >= 3 then return end
+      local i = 0
+      while true do
+        local sd = reaper.EnumerateSubdirectories(d, i); if not sd then break end
+        walk(d .. "/" .. sd, depth + 1); i = i + 1
+      end
+    end
+    for _, rt in ipairs(roots) do walk(rt, 0) end
+    return dirs
+  end
   local dirs = { "/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts" }
   local h = os.getenv("HOME"); if h then dirs[#dirs + 1] = h .. "/Library/Fonts" end
   return dirs
 end
 
 -- Police d'interface par défaut, touche Alt/Option.
-P.UI_FONT = P.IS_MAC and "Helvetica" or "Arial"
+P.UI_FONT = P.IS_MAC and "Helvetica" or P.IS_LINUX and "DejaVu Sans" or "Arial"
 P.ALT_NAME = P.IS_MAC and "Option" or "Alt"
 
 return P

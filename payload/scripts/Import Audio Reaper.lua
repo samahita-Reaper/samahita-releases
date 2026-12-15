@@ -401,6 +401,32 @@ local function list_media_files(folder)
   return out
 end
 
+-- 15/12 : une video de montage se reconnait a son SON, pas a son nom : pas de piste audio, ou une piste
+-- audio vide (pic a -inf). Regle les cas ou toutes les videos portent "OCD" / "VP", et les noms trompeurs
+-- ("Planet..."). Mesure du pic sur la premiere minute, gardee en memoire (chemin + taille du fichier).
+-- Renvoie true (son), false (muette) ou nil (mesure impossible : on garde alors la regle des noms).
+local function video_has_sound(path)
+  if not (reaper.CalculateNormalization and reaper.PCM_Source_CreateFromFile) then return nil end
+  local f = io.open(path, "rb"); if not f then return nil end
+  local size = f:seek("end"); f:close()
+  local key = path:gsub("[=%[%]\r\n]", "_") .. "|" .. tostring(size)
+  local c = reaper.GetExtState("Samahita_video_sound", key)
+  if c == "1" then return true elseif c == "0" then return false end
+  local src = reaper.PCM_Source_CreateFromFile(path); if not src then return nil end
+  local res
+  if (reaper.GetMediaSourceNumChannels(src) or 0) < 1 then
+    res = false                                         -- aucune piste audio
+  else
+    local len = reaper.GetMediaSourceLength(src) or 0
+    -- gain pour amener le pic a 0 dBFS : silence -> 0, infini, NaN ou tres grand selon le cas
+    local g = reaper.CalculateNormalization(src, 2, 0, 0, math.min(len, 60))
+    res = (g ~= nil and g == g and g > 0 and g < 1e5)   -- pic au-dessus de -100 dBFS = du son
+  end
+  reaper.PCM_Source_Destroy(src)
+  reaper.SetExtState("Samahita_video_sound", key, res and "1" or "0", true)
+  return res
+end
+
 local function collect_files(folder)
   local buckets = {
     fx = {},
@@ -437,7 +463,9 @@ local function collect_files(folder)
     elseif VIDEO_EXTENSIONS[ext] and is_titles_video(name) then
       -- "All titles" : ignoree partout (28/11)
     elseif VIDEO_EXTENSIONS[ext] then
-      if is_silent_video(name) then
+      local snd = video_has_sound(join_path(folder, file))   -- 15/12 : le son d'abord, le nom en secours
+      if snd == nil then snd = not is_silent_video(name) end
+      if not snd then
         table.insert(silent, file)
       else
         table.insert(buckets.video, file)

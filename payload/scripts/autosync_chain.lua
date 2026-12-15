@@ -301,8 +301,6 @@ local function inventory_view()
   else line(RED, "Video : none") end
   if S.videos_chosen then
     -- deja affiche avec la video choisie (27/11)
-  elseif S.stems == 2 then
-    line(GREY, "Editing video : not used (No stems: the English video stays on the Video track)")
   elseif INV.plan and (INV.video or INV.in_project.video) then
     line(GREEN, "Editing video : " .. INV.plan .. " (replaces the English video at the end)")
   end
@@ -962,13 +960,15 @@ local function frame()
       return not INV.en_named and nsound >= 2
     end
     local function go()
-      -- No stems : la video anglaise reste sur la piste Video a la fin (pas de video plan, 26/11)
       -- fin de chaine : video de montage choisie dans la fenetre (27/11), sinon regle des noms ;
       -- "je n'en ai pas" ou No stems sans choix -> la video anglaise reste
-      local no_swap = S.stems == 2
+      -- 15/12 : plus d'exception No stems : la video de montage, si elle existe, est posee au-dessus comme en Stems
+      local no_swap = false
       if S.videos_chosen then no_swap = (S.plan_rel == nil) end
       r.SetProjExtState(0, "AutoSync_chain", "no_plan_swap", no_swap and "1" or "0")
-      r.SetProjExtState(0, "AutoSync_chain", "plan_video", (S.videos_chosen and S.plan_rel) and IMP.join_path(FOLDER, S.plan_rel) or "")
+      -- 15/12 : sans choix dans la fenetre, la video de montage reperee a son son (muette) ; plus la regle des noms
+      local plan = S.videos_chosen and S.plan_rel or (not S.videos_chosen and INV.plan) or nil
+      r.SetProjExtState(0, "AutoSync_chain", "plan_video", plan and IMP.join_path(FOLDER, plan) or "")
       if S.stems == 2 and not S.video_rel and not INV.in_project.video then S.video_rel = INV.nostems_video end
       -- video anglaise evidente : passee a l'import telle quelle (27/11 : l'import ne la redevine pas)
       if not S.video_rel and not INV.in_project.video and INV.en_video then S.video_rel = INV.en_video end
