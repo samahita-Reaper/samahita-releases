@@ -608,7 +608,7 @@ local function main()
       -- fenetre fermee : le calcul continue, application a la fin
     end
     if file_exists(fdone) then return finish_apply() end
-    if os.time() - t0 > 1800 then gfx.quit(); return done_msg("error", "R8: no answer after 30 min (see AutoSync/r8/r8_log.txt)") end
+    if os.time() - t0 > 7200 then gfx.quit(); return done_msg("error", "R8: no answer after 2 h (see AutoSync/r8/r8_log.txt)") end
     local dots = string.rep(".", math.floor(os.clock() * 2) % 4)
     draw("R8: aligning the dub with the English (LLM)" .. dots, string.format("%d s — REAPER stays usable", os.time() - t0))
     r.defer(loop)

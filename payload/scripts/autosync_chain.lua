@@ -403,7 +403,7 @@ local ID_SUBS   = script_action("autosync_srt_V4.lua",       "_RSa31396cc79808fc
 local ID_SUPERS = script_action("autosync_supers.lua",       "_RS66b46b132a81b15fe797c4a345a8e7dcea630cfa")  -- Titles detection
 local SUP_MAX_S = { 0, 30, 120, 0 }               -- Titles detection : secondes lues (0 = toute la video) ; 1 = non (23/11)
 local FALLBACK_BELOW = 0.85         -- Fluctuating : moins de 85 % de blocs cales -> Chaotic (reaper-mcp)
-local SYNC_TIMEOUT_S = 3600
+local SYNC_TIMEOUT_S = 4 * 3600          -- 15/12 : 4 h (avant 60 min, trop court pour les longues videos) ; le bouton Stop arrete avant si besoin
 local RUN = nil                     -- { steps = {...}, ... } pendant l'enchainement
 
 local function step(name)
@@ -598,7 +598,7 @@ local function after_sync()
   end)
   end
   if not S.r8 then return mix_and_subs() end
-  chain_action(RUN.st_r8, ID_R8, "autosync_r8.lua", "r8_request", "r8_report", S.voice == 2 and "ai" or "human", 1800,
+  chain_action(RUN.st_r8, ID_R8, "autosync_r8.lua", "r8_request", "r8_report", S.voice == 2 and "ai" or "human", 7200,   -- 15/12 : 2 h (avant 30 min)
     "R8: aligning the dub with the English (LLM), then cuts / moves / speed-ups...", mix_and_subs)
 end
 
