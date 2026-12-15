@@ -195,6 +195,21 @@ function P.run_engine_bg(cmd, env, log, done)
   os.execute(P.bg_command(cmd, env, log, done))
 end
 
+-- 15/12 : bouton Stop de la chaine Shift+Ctrl+G : ferme le moteur en cours (synchro, R8, sous-titres,
+-- titres). Seul le processus du moteur est vise, pas le shell qui l'a lance : celui-ci ecrit alors
+-- son fichier "done" (code d'erreur) et la boucle d'attente du script s'arrete d'elle-meme.
+-- La separation n'est pas tuee : elle s'arrete proprement par son fichier d'annulation.
+-- Retourne vrai si un moteur a ete ferme.
+function P.kill_engines()
+  if P.IS_WIN then
+    local out = reaper.ExecProcess('taskkill /F /T /IM autosync-engine.exe', 10000)
+    return out ~= nil and tonumber(out:match("^(%-?%d+)")) == 0
+  end
+  -- ^/ : le moteur lui-meme (chemin absolu) ; le shell parent ("sh -c ...") n'est pas touche
+  return os.execute("a=1; pkill -f '^/.*/AutoSync/autosync-engine( |$)' && a=0; " ..
+    "pkill -f '^/.*/engine-py/sync_matcher_V2[.]py' && a=0; exit $a") == true
+end
+
 -- Terminal visible qui exécute cmd (installation de modules, etc.).
 function P.open_terminal(cmd, title)
   if P.IS_WIN then

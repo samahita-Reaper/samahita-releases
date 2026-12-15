@@ -238,6 +238,10 @@ local function progress_ui(ctx)
   local function loop()
     local now = reaper.time_precise()
     if now - last_poll > 0.3 then ctx.st = read_status(ctx.status) or ctx.st; last_poll = now end
+    if ctx.in_chain and not ctx.cancel_sent and reaper.GetExtState("AutoSync_chain", "cancel") == "1" then
+      local f = io.open(ctx.cancel, "w"); if f then f:write("1"); f:close() end   -- 15/12 : Stop de la chaine
+      ctx.cancel_sent = true
+    end
     local st = ctx.st
     if open then
       if gfx.getchar() < 0 then open = false; gfx.quit() else draw(st) end
@@ -282,8 +286,9 @@ end
 -- Écrit les jobs, lance le moteur en arrière-plan, puis la fenêtre de progression.
 -- on_done(jobs, model) remplace la création des pistes Voix/Fond (script d'import).
 -- on_fail(etat, message) : appele en cas d'erreur ou d'annulation (chaine Shift+Ctrl+G, 16/11).
-local function start(jobs, model, run, outdir, stamp, on_done, on_fail)
-  local ctx = { jobs = jobs, model = model, on_done = on_done, on_fail = on_fail,
+-- in_chain (15/12) : lancee par la chaine Shift+Ctrl+G -> son bouton Stop annule la separation.
+local function start(jobs, model, run, outdir, stamp, on_done, on_fail, in_chain)
+  local ctx = { jobs = jobs, model = model, on_done = on_done, on_fail = on_fail, in_chain = in_chain,
     jobsfile = outdir .. SEP .. "_jobs_" .. stamp .. ".json",
     status = outdir .. SEP .. "_statut_" .. stamp .. ".json",
     cancel = outdir .. SEP .. "_annuler_" .. stamp .. ".flag" }

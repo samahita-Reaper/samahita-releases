@@ -367,7 +367,7 @@ end
 -- session question), as are technical folders. Entries are paths RELATIVE to
 -- the session folder; the category is decided on the file name alone.
 local MEDIA_SKIP_DIRS = { backups = true, peaks = true, autosync = true, media = true, ["audio files"] = true }
-local MEDIA_MAX_DEPTH = 2
+local MEDIA_MAX_DEPTH = 4             -- 15/12 : 4 niveaux de sous-dossiers (avant 2)
 
 local function list_media_files(folder)
   local out = {}
@@ -1943,7 +1943,7 @@ local function main()
     end, function(state, why)
       chain_import_report("ok", "voice / background separation " .. tostring(state) .. " (" .. tostring(why or "") ..
         "): Dialogue keeps the video's full audio")
-    end)
+    end, CHI ~= nil)   -- 15/12 : chaine -> le bouton Stop annule la separation
   end
 
   if #warnings > 0 then

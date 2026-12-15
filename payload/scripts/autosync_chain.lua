@@ -326,9 +326,9 @@ local function inventory_view()
   end
   if INV.in_project.dub then
   elseif S.dub == 6 then
-    line(ORANGE, "     then the chain stops: add the other voice(s) on the Dub track by hand, then Shift+Ctrl+G again (each block -> -20 LUFS)")
+    line(ORANGE, "     then the chain pauses: add the other voice(s) on the Dub track, then Continue (each added block -> -20 LUFS)")
   elseif S.dub == 4 then
-    line(ORANGE, "Dub : manual -> the other tracks are imported, then the chain stops: place the Dub, then Shift+Ctrl+G again")
+    line(ORANGE, "Dub : manual -> the other tracks are imported, then the chain pauses: place the Dub, then Continue")
   end
   if INV.in_project.dub then
   elseif S.dub == 3 or S.dub == 5 then
@@ -727,11 +727,58 @@ local function run_sync(st)
   end)
 end
 
+-- ── Dub pose a la main (15/12) ──
+-- RP + Manual / Manual : la chaine se met en pause apres l'import ; on pose le Dub manquant,
+-- puis "Continue" : chaque bloc AJOUTE sur Dub est normalise a -20 LUFS, puis la chaine reprend.
+-- Les blocs deja sur Dub a la pause (session REAPER, deja normalisee) sont reperes par leur GUID ;
+-- si on ne peut pas les distinguer (bloc de session coupe, colle ou supprime, ou rien d'ajoute),
+-- tous les blocs du Dub sont normalises un par un.
+local function dub_items()
+  local items = {}
+  for i = 0, r.CountTracks(0) - 1 do
+    local tr = r.GetTrack(0, i)
+    local _, n = r.GetTrackName(tr)
+    if n == IMP.TRACK_NAMES.dub then
+      for j = 0, r.CountTrackMediaItems(tr) - 1 do items[#items + 1] = r.GetTrackMediaItem(tr, j) end
+    end
+  end
+  return items
+end
+local function item_guid(it) return select(2, r.GetSetMediaItemInfo_String(it, "GUID", "", false)) end
+local function remember_dub_before()
+  local g = {}
+  for _, it in ipairs(dub_items()) do g[#g + 1] = item_guid(it) end
+  r.SetProjExtState(0, "AutoSync_chain", "dub_before", table.concat(g, ","))
+end
+local function normalize_placed_dub()
+  local items = dub_items()
+  local _, before = r.GetProjExtState(0, "AutoSync_chain", "dub_before")
+  r.SetProjExtState(0, "AutoSync_chain", "dub_before", "")
+  r.SetProjExtState(0, "AutoSync_chain", "dub_pending", "")
+  local known, nknown = {}, 0
+  for g in (before or ""):gmatch("[^,]+") do known[g] = true; nknown = nknown + 1 end
+  local new, found = {}, 0
+  for _, it in ipairs(items) do
+    if known[item_guid(it)] then found = found + 1 else new[#new + 1] = it end
+  end
+  local only_new = nknown > 0 and found == nknown and #new > 0
+  local list = only_new and new or items
+  r.Undo_BeginBlock2(0)
+  local w = IMP.normalize_items_each(list, "Dub (placed by hand)")
+  r.Undo_EndBlock2(0, "Samahita: Dub normalized", -1)
+  if w then return " " .. w end
+  return string.format(" Dub: %d block(s) normalized to %d LUFS one by one (%s).", #list, IMP.LUFS_TARGET or -20,
+    only_new and (found .. " block(s) from the REAPER session left as they were")
+    or nknown > 0 and "the blocks from the session could not be told apart: all blocks" or "all blocks")
+end
+
 -- ── import ──
 local function start_chain()
   RUN = RUN or { steps = {}, finished = false }
+  r.DeleteExtState("AutoSync_chain", "cancel", false)     -- 15/12 : drapeau du bouton Stop
   local st_imp = step("Import")
   local st_sync = step(S.voice == 2 and S.ai_kind == 2 and "Sync (Chaotic)" or "Sync")
+  RUN.st_imp, RUN.st_sync = st_imp, st_sync
   if S.voice == 2 and S.ai_kind == 2 and S.tech then RUN.st_intro = step("Technical intro") end
   if S.r8 then RUN.st_r8 = step("Refine sync (R8)") end
   RUN.st_mix = step("Mix + de-ess")
@@ -744,23 +791,17 @@ local function start_chain()
     -- d'un bloc a -20 LUFS (comme a l'import), puis la chaine continue.
     -- (23/11) : aussi apres un arret volontaire (Dub manuel, session a plusieurs pistes) : drapeau dub_pending
     local _, pend = r.GetProjExtState(0, "AutoSync_chain", "dub_pending")
-    if (S.dub == 3 or pend == "1") and IMP and IMP.normalize_items_as_one then
-      -- (28/11) Dub pose a la main apres un arret : chaque bloc a -20 LUFS (plusieurs voix possibles) ;
-      -- session seule : un gain commun, comme avant
-      local each = pend == "1" and S.dub ~= 1 and IMP.normalize_items_each
+    if pend == "1" and S.dub ~= 1 and IMP and IMP.normalize_items_each then
+      note = normalize_placed_dub()        -- 15/12 : les blocs ajoutes a la main, sinon tous, un par un
+    elseif (S.dub == 3 or pend == "1") and IMP and IMP.normalize_items_as_one then
+      -- Audio files sans moment (S.dub 3) ou session seule a plusieurs pistes : un gain commun, comme avant
       r.SetProjExtState(0, "AutoSync_chain", "dub_pending", "")
-      local items = {}
-      for i = 0, r.CountTracks(0) - 1 do
-        local tr = r.GetTrack(0, i)
-        local _, n = r.GetTrackName(tr)
-        if n == IMP.TRACK_NAMES.dub then
-          for j = 0, r.CountTrackMediaItems(tr) - 1 do items[#items + 1] = r.GetTrackMediaItem(tr, j) end
-        end
-      end
+      r.SetProjExtState(0, "AutoSync_chain", "dub_before", "")
+      local items = dub_items()
       r.Undo_BeginBlock2(0)
-      local w = each and IMP.normalize_items_each(items, "Dub (placed by hand)") or (not each and IMP.normalize_items_as_one(items, "Dub (placed by hand)")) or nil
+      local w = IMP.normalize_items_as_one(items, "Dub (placed by hand)")
       r.Undo_EndBlock2(0, "Samahita: Dub normalized", -1)
-      note = w and (" " .. w) or string.format(" Dub (%d item(s)) normalized to %d LUFS%s.", #items, IMP.LUFS_TARGET or -20, each and ", block by block" or "")
+      note = w and (" " .. w) or string.format(" Dub (%d item(s)) normalized to %d LUFS.", #items, IMP.LUFS_TARGET or -20)
     end
     set(st_imp, "done", "Dialogue and Dub already in the project: import skipped." .. note)
     r.Main_SaveProject(0, false)                    -- etat d'avant synchro (rechargement apres la coupe de l'intro TTS)
@@ -789,8 +830,17 @@ local function start_chain()
     -- (28/11) session + fichiers : la session peut etre deja sur Dub (nb > 0) et les fichiers non places
     if nd > 0 and (S.dub == 4 or S.dub == 6 or unplaced or multi or (S.dub == 3 and nb == 0)) then
       r.SetProjExtState(0, "AutoSync_chain", "dub_pending", "1")
+      remember_dub_before()                -- 15/12 : blocs deja sur Dub (session), pour ne normaliser que les ajouts
       if project_ok() then r.Main_SaveProject(0, false) end
       set(st_imp, "done", note)
+      if (S.dub == 4 or S.dub == 6) and not multi then
+        -- 15/12 : pause au lieu d'un arret ; "Continue" dans cette fenetre reprend la chaine
+        RUN.paused = { text = (S.dub == 4 and "Dub: manual." or "REAPER session imported on Dub (RP + Manual).") ..
+          " Put the missing Dub audio on the Dub track, at the right places, then click Continue:" ..
+          " each block you added is normalized to -20 LUFS, then the chain carries on." }
+        set(st_sync, "waiting", "paused: place the Dub, then Continue")
+        return
+      end
       local why = S.dub == 4 and "Dub: manual."
                or S.dub == 6 and not multi and "REAPER session imported on Dub (RP + Manual): add the other voice(s) by hand."
                or unplaced and "Several Dub files without a time or an order number (Dub01, Dub02...) in their name."
@@ -809,6 +859,18 @@ local function start_chain()
     set(st_imp, "error", "no answer from the import")
     finish(false, "Import timed out.")
   end)
+end
+
+-- 15/12 : "Continue" apres la pause (Dub pose a la main) : normalisation, puis la synchro.
+local function continue_after_pause()
+  if not RUN or not RUN.paused or RUN.finished then return end
+  if not project_ok() then RUN.paused.err = "Go back to the project tab of this chain first."; return end
+  if #dub_items() == 0 then RUN.paused.err = "The Dub track is empty: put the Dub on it first."; return end
+  RUN.paused = nil
+  local note = normalize_placed_dub()
+  RUN.st_imp.detail = RUN.st_imp.detail .. note
+  r.Main_SaveProject(0, false)                      -- etat d'avant synchro (repli Chaotic, coupe de l'intro TTS)
+  run_sync(RUN.st_sync)
 end
 
 -- "What will run" : 5 etapes simples (21/11) ; le detail reste dans la progression et le rapport.
@@ -946,9 +1008,26 @@ local function frame()
           line(GREY, string.format("closing in %d s (report in AutoSync/chain_log.txt)", left))
         end
       end
-    elseif ImGui.Button(ctx, "Stop waiting", 120) then
-      RUN.stopped = true
-      finish(false, "Stopped waiting. If the sync engine had started, it may still finish in the background.")
+    else
+      if RUN.paused then                                  -- 15/12 : pause, Dub a poser a la main
+        ImGui.Spacing(ctx)
+        ImGui.PushTextWrapPos(ctx, 0)
+        ImGui.TextColored(ctx, ORANGE, RUN.paused.text)
+        if RUN.paused.err then ImGui.TextColored(ctx, 0xE06060FF, RUN.paused.err) end
+        ImGui.PopTextWrapPos(ctx)
+        if ImGui.Button(ctx, "Continue", 120) then RUN.paused.err = nil; r.defer(continue_after_pause) end
+        ImGui.SameLine(ctx, 0, 10)
+      end
+      if ImGui.Button(ctx, RUN.paused and "Stop" or "Stop waiting", 120) then
+        -- 15/12 : arret reel : les etapes en cours s'arretent (drapeau lu par la synchro, la separation,
+        -- R8, les sous-titres, les titres) et les moteurs en cours sont fermes.
+        RUN.stopped = true
+        r.SetExtState("AutoSync_chain", "cancel", "1", false)
+        local killed = PLAT.kill_engines and PLAT.kill_engines()
+        finish(false, RUN.paused and "Stopped. Place the Dub, then run Shift+Ctrl+G again: it will normalize the Dub and carry on."
+          or ("Stopped" .. (killed and " (running engine closed)" or "") ..
+              ". The project keeps what was done before the stop; the sync is undone if it was running."))
+      end
     end
   else
     -- Video anglaise pas evidente (26/11) : No stems = une seule video anglaise, prise telle quelle ;

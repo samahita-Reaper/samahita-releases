@@ -2074,7 +2074,14 @@ local function on_python_done(success)
   reaper.ShowMessageBox(msg, "Auto Sync — Complete", 0)
 end
 
+local CHAIN_MODE = false   -- 15/12 : vrai si lance par la chaine Shift+Ctrl+G (bouton Stop)
 local function poll_python_log()
+  -- 15/12 : Stop de la chaine : le moteur est ferme par la chaine ; on n'applique rien et
+  -- le projet revient a son etat d'avant la synchro.
+  if CHAIN_MODE and reaper.GetExtState("AutoSync_chain", "cancel") == "1" then
+    rollback_prep("stopped by the user")
+    return
+  end
   -- Read new content from log file
   local f = io.open(_poll_log_path, "r")
   if f then
@@ -3039,6 +3046,7 @@ local function ch_take_request()
   local id, mode, lang, ai, clean = v:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|?([^|]*)$")
   if not id then return false end
   CH = { id = id, mode = mode, language = lang, ai = (ai == "1"), clean = tonumber(clean) or 0, done = false }
+  CHAIN_MODE = true
   reaper.MB = ch_dialog
   reaper.ShowMessageBox = ch_dialog
   reaper.GetUserInputs = function(title)

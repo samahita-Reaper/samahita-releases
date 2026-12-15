@@ -601,6 +601,9 @@ local function main()
     done_msg("ok", table.concat(lines, "\n"))
   end
   local function loop()
+    if CHR and r.GetExtState("AutoSync_chain", "cancel") == "1" then   -- 15/12 : Stop de la chaine
+      return done_msg("error", "R8: stopped by the user")
+    end
     if gfx.getchar() == -1 and not file_exists(fdone) then
       -- fenetre fermee : le calcul continue, application a la fin
     end

@@ -353,6 +353,9 @@ local function main()
   -- echoue, on previent (sinon on attendrait un .srt qui n'arrive jamais).
   -- En cas de succes : pose sur la piste, des que le projet d'origine est actif.
   local function watch_done()
+    if CHS and r.GetExtState("AutoSync_chain", "cancel") == "1" then   -- 15/12 : Stop de la chaine
+      chain_report("error", "subtitles: stopped by the user"); return
+    end
     if not file_exists(done) then
       if os.time() - t0 > 3600 then chain_report("error", "no subtitles after 1 hour (see subtitles_log.txt)"); return end
       r.defer(watch_done); return
@@ -370,6 +373,9 @@ local function main()
   end
 
   local function loop()
+    if CHS and r.GetExtState("AutoSync_chain", "cancel") == "1" then   -- 15/12 : Stop de la chaine
+      gfx.quit(); chain_report("error", "subtitles: stopped by the user"); return
+    end
     local ch = gfx.getchar()
     if ch == -1 then                              -- fenetre fermee a la main
       gfx.quit()

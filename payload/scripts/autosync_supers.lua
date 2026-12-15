@@ -192,6 +192,9 @@ local function main()
       #supers, out.error and (" in English, " .. out.error) or "", table.concat(list, ", "), nd))
   end
   local function loop()
+    if CHR and r.GetExtState("AutoSync_chain", "cancel") == "1" then   -- 15/12 : Stop de la chaine
+      return done_msg("error", "Titles detection: stopped by the user")
+    end
     if file_exists(fdone) then return finish() end
     if os.time() - t0 > 1800 then if not CHR then gfx.quit() end; return done_msg("error", "Titles detection: no answer after 30 min (see AutoSync/supers/supers_log.txt)") end
     local dots = string.rep(".", math.floor(os.clock() * 2) % 4)
