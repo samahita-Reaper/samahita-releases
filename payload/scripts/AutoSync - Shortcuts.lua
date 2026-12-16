@@ -92,7 +92,7 @@ local function draw()
   local x0, y = 20*s, 16*s
   gfx.setfont(1); col(C.text); gfx.x, gfx.y = x0, y; gfx.drawstr("Samahita V4 - Keyboard shortcuts")
   gfx.setfont(3); col(C.dim)
-  local hint = IS_MAC and "Mac: Control key (not Command)" or "Windows"
+  local hint = IS_MAC and "Mac: Control key (not Command)" or PLAT.IS_LINUX and "Linux" or "Windows"
   gfx.x, gfx.y = x0, y + 28*s; gfx.drawstr(hint .. "   ·   Tab: other page   ·   Esc or Shift+Ctrl+Space to close")
   y = y + 52*s
   -- onglets

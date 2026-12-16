@@ -1,5 +1,5 @@
 -- autosync_platform.lua — tout ce qui dépend du système, en un seul endroit.
--- Mac ARM (macOS-arm64), Mac Intel (OSX64), Windows (Win64/Win32) et Linux (linux-x86_64, 14/12).
+-- Mac ARM (macOS-arm64), Mac Intel (OSX64), Windows (Win64/Win32) et Linux (GetOS = "Other", 14/12 puis 16/12).
 --
 -- Chargement depuis un script placé dans le même dossier :
 --   local SCRIPT_DIR = ({reaper.get_action_context()})[2]:match("^(.*[\\/])") or ""
@@ -16,9 +16,18 @@ function P.detect()
   local lo = os_name:lower()
   local is_win = lo:find("^win") ~= nil
   local is_mac = lo:find("osx") ~= nil or lo:find("macos") ~= nil
-  local is_linux = lo:find("linux") ~= nil
+  -- 16/12 : REAPER Linux repond "Other" a GetOS (mesure sur REAPER 7.86 / Ubuntu 26.04), jamais "linux..." :
+  -- l'ancien test lo:find("linux") etait toujours faux, et Linux prenait les branches Mac (cles d'API via
+  -- "security" introuvable = perdues, terminal via osascript, polices de /System/Library). REAPER ne tourne
+  -- que sous Windows, macOS et Linux : ni Windows ni Mac = Linux.
+  local is_linux = not is_win and not is_mac
   local arch = "x64"
-  if lo:find("arm64") or lo:find("aarch64") then arch = "arm64"
+  if is_linux then
+    -- architecture lue dans GetAppVersion (ex. "7.86/linux-x86_64") ; pas de test "32" (version 7.32...)
+    local av = ((reaper.GetAppVersion and reaper.GetAppVersion()) or ""):lower()
+    if av:find("aarch64") or av:find("arm64") then arch = "arm64"
+    elseif av:find("i686") or av:find("i386") then arch = "x86" end
+  elseif lo:find("arm64") or lo:find("aarch64") then arch = "arm64"
   elseif lo:find("32") then arch = "x86" end
   return {
     os = os_name, is_win = is_win, is_mac = is_mac, is_linux = is_linux, arch = arch,

@@ -124,8 +124,11 @@ local function fmt_mp4_avf(w, h, fps)
   return b64(string.pack("<c4i4i4i4i4i4i4i4fi4i4", "FVAX", 0, 0, 16000, 0, 256, w, h, fps, 0, 95) .. "\0\0")
 end
 -- encodeur principal selon le systeme, l'autre en repli
+-- Linux (16/12) : pas d'AVFoundation -> encodeur FFmpeg/libav de REAPER (bibliotheques libavformat / libavcodec
+-- du systeme, paquet ffmpeg), comme sous Windows. Avant : rendu AVFoundation rate a chaque export, WAV refait
+-- seul, puis repli FFmpeg (4 passes au lieu d'une).
 local function fmt_mp4(w, h, fps)
-  if IS_WIN then return fmt_mp4_ffmpeg(w, h, fps), nil, "FFmpeg" end
+  if IS_WIN or PLAT.IS_LINUX then return fmt_mp4_ffmpeg(w, h, fps), nil, "FFmpeg" end
   return fmt_mp4_avf(w, h, fps), fmt_mp4_ffmpeg(w, h, fps), "AVFoundation"
 end
 
@@ -718,6 +721,7 @@ local function export()
                                                          V.with and "with" or "without", #V.titles > 0 and (V.with_t and ", with titles" or ", without titles") or "",
                                                          (video_done and ", same pass as the audio" or "") .. ", " .. tostring(V.enc))
                                        or (IS_WIN and "Video: REAPER could not render the MP4 (FFmpeg libraries for REAPER?)"
+                                           or PLAT.IS_LINUX and "Video: REAPER could not render the MP4 (FFmpeg libraries for REAPER? sudo apt install ffmpeg)"
                                                   or "Video: REAPER could not render the MP4 (AVFoundation and FFmpeg encoders both failed)"))
   end
 
