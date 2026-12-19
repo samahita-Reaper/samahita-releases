@@ -487,7 +487,8 @@ local function sync_once(st, mode, then_fn)
   set(st, "running", mode .. " running (transcription + AI matching, several minutes)...")
   r.DeleteExtState("AutoSync_chain", "sync_report", false)
   r.SetExtState("AutoSync_chain", "sync_request",
-    table.concat({ id, mode, S.language, (S.voice == 2) and "1" or "0", tostring(S.clean_lvl) }, "|"), false)
+    table.concat({ id, mode, S.language, (S.voice == 2) and "1" or "0", tostring(S.clean_lvl),
+      (S.voice == 2) and (S.ai_kind == 2 and "tts" or "dubbing") or "" }, "|"), false)
   if not run_action(ID_SYNC) then
     r.DeleteExtState("AutoSync_chain", "sync_request", false)
     set(st, "error", "Samahita action not registered (auto_sync_pipeline_V2.lua)")

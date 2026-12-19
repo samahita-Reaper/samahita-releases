@@ -122,6 +122,7 @@ local CLEAN_FX_DENOISE = "JS: Voice De-noise Delta/voice_denoise.jsfx"
 -- Preremplit le decoupage (30/11 : memes reglages pour l'IA et l'humain ; avant, IA = fin du Dub 0,1 s)
 -- et declenche l'acceleration calculee dans le prep (prepare_dub_audio).
 local AI_VOICE = false
+local AI_DUBBING = false   -- 19/12 : chaine, AI -> Dubbing : niveau remis bloc par bloc apres le split
 local HUMAN_DUB_TRAIL, AI_DUB_TRAIL, DEFAULT_MIN_SILENCE = 0.200, 0.200, 0.149   -- 30/11 : IA = humain (avant 0,1 s)
 
 -- Chronos : récap regroupé en fin de console (==== TIMINGS ====)
@@ -1252,6 +1253,52 @@ local function normalize_items_as_one(items)
   return true, combined_lufs, sampled, n_analyzed, #list
 end
 
+-- 19/12 : AI Dubbing (Shift+Ctrl+G) : un fichier de doublage IA melange plusieurs voix a des niveaux
+-- differents. Apres le gain commun et le split, chaque bloc est remis a -20 LUFS. Garde-fous : un bloc de
+-- moins de BLK_MIN_LEN s (mot, souffle, rire) prend la correction du bloc long le plus proche (LUFS peu
+-- fiable sur si peu de son) ; la correction reste dans +/- BLK_MAX_DB du gain commun (un chuchotement
+-- n'est pas remonte au niveau d'une phrase normale). La mesure SWS inclut deja le volume du bloc.
+local BLK_MIN_LEN, BLK_MAX_DB = 1.5, 10.0
+local function normalize_dub_blocks(items)
+  local list = {}
+  for _, it in ipairs(items) do
+    local tk = reaper.GetActiveTake(it)
+    if tk and not reaper.TakeIsMIDI(tk) then
+      local pos = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
+      local len = reaper.GetMediaItemInfo_Value(it, "D_LENGTH")
+      local e = { take = tk, mid = pos + len / 2 }
+      if len >= BLK_MIN_LEN then
+        local lufs = get_take_lufs(tk)
+        if lufs and lufs > -150 then
+          e.db = math.max(-BLK_MAX_DB, math.min(BLK_MAX_DB, TARGET_LUFS - lufs))
+        end
+      end
+      list[#list + 1] = e
+    end
+  end
+  local long = {}
+  for _, e in ipairs(list) do if e.db then long[#long + 1] = e end end
+  if #long == 0 then return "AI Dubbing : aucun bloc assez long, niveaux par bloc inchanges" end
+  local n_short, n_cap, maxd = 0, 0, 0
+  for _, e in ipairs(list) do
+    local d = e.db
+    if not d then
+      local best, bd = nil, math.huge
+      for _, l in ipairs(long) do
+        local dist = math.abs(l.mid - e.mid)
+        if dist < bd then best, bd = l, dist end
+      end
+      d = best.db; n_short = n_short + 1
+    end
+    if math.abs(d) >= BLK_MAX_DB - 1e-9 then n_cap = n_cap + 1 end
+    maxd = math.max(maxd, math.abs(d))
+    local cur = reaper.GetMediaItemTakeInfo_Value(e.take, "D_VOL")
+    reaper.SetMediaItemTakeInfo_Value(e.take, "D_VOL", cur * 10 ^ (d / 20))
+  end
+  return string.format("AI Dubbing : %d blocs remis a -20 LUFS un par un (%d courts alignes sur le bloc voisin, %d limites a +/-%.0f dB, correction max %.1f dB)",
+    #list, n_short, n_cap, BLK_MAX_DB, maxd)
+end
+
 local function normalize_track(items)
   if #items == 0 then return "vide" end
   if #items == 1 then
@@ -1881,6 +1928,11 @@ function run_prep()
       local n = split_track(dub_tr, P_DUB)
       summary[#summary + 1] = string.format("Dub : split -> %d clips", n)
       timer("split Dub", reaper.time_precise() - _t)
+      if AI_DUBBING then
+        _t = reaper.time_precise()
+        summary[#summary + 1] = normalize_dub_blocks(collect_items(dub_tr))
+        timer("normalize Dub blocks (AI Dubbing)", reaper.time_precise() - _t)
+      end
     end
     if dialogue_tr and #collect_items(dialogue_tr) > 0 then
       local _t = reaper.time_precise()
@@ -2872,6 +2924,7 @@ local function on_mode_chosen(modekey)
   FINALIZE_ENABLED = true
   -- Voix IA ? (Fluctuating / Chaotic) : preremplit le decoupage de la fenetre suivante
   AI_VOICE = false
+  AI_DUBBING = false                   -- hors chaine : gain commun comme avant (19/12)
   if modekey == "Fluctuating" or modekey == "Chaotic" then
     AI_VOICE = reaper.MB("Is the dubbing an AI voice?", "Samahita", 4) == 6   -- 4 = Yes / No
   end
@@ -3043,9 +3096,13 @@ local function ch_take_request()
   local v = reaper.GetExtState("AutoSync_chain", "sync_request")
   if v == "" then return false end
   reaper.DeleteExtState("AutoSync_chain", "sync_request", false)
-  local id, mode, lang, ai, clean = v:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|?([^|]*)$")
-  if not id then return false end
-  CH = { id = id, mode = mode, language = lang, ai = (ai == "1"), clean = tonumber(clean) or 0, done = false }
+  -- id|mode|langue|ia|nettoyage|type de voix IA (19/12 : "dubbing" / "tts", champ facultatif)
+  local f = {}
+  for x in (v .. "|"):gmatch("([^|]*)|") do f[#f + 1] = x end
+  local id, mode, lang, ai, clean, kind = f[1], f[2], f[3], f[4], f[5], f[6]
+  if not id or id == "" or not mode then return false end
+  CH = { id = id, mode = mode, language = lang or "", ai = (ai == "1"), clean = tonumber(clean) or 0,
+         kind = kind or "", done = false }
   CHAIN_MODE = true
   reaper.MB = ch_dialog
   reaper.ShowMessageBox = ch_dialog
@@ -3086,6 +3143,7 @@ local function ch_run()
   if ASR_PROVIDER ~= "elevenlabs" and ASR_PROVIDER ~= "assemblyai" then ASR_PROVIDER = "elevenlabs" end
   MATCH_MODE, PREP_ENABLED, FINALIZE_ENABLED = "gemini", true, true
   set_clean_level(CH.clean)            -- anglais nettoye avant les coupes : 0 non, 1 oui, 2 fort (23-24/11)
+  AI_DUBBING = CH.ai and CH.kind == "dubbing"   -- 19/12 : niveau par bloc apres le split
   AI_VOICE = CH.ai                     -- voix IA : debut du Dub recale sur l'anglais (+ acceleration)
   SPLIT_DUB_TRAIL = AI_VOICE and AI_DUB_TRAIL or HUMAN_DUB_TRAIL
   reaper.SetProjExtState(0, "AutoSync", "ai_voice", AI_VOICE and "1" or "0")   -- lu par R8 (Ctrl+Shift+B)
