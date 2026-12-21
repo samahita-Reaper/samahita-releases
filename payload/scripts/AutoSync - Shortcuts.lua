@@ -50,6 +50,7 @@ local PAGES = {
     { title="SUBTITLES TOOLS", col=C.sub, rows={
       {"Shift+T",        "Edit subtitles", "Shift+Left/Right move text, Shift+Down cuts in two, Titles track"},
       {ALT.."+T",        "Subtitle style", "Position (XY pad), font, size, colours: whole track or selected items"},
+      {"Ctrl+"..ALT.."+T",  "Realign subtitles", "After moving Dub blocks: subtitles follow, gaps of 2 frames or less closed, .srt updated"},
     }},
     { title="EXPORT", col=C.mix, rows={
       {"Shift+Ctrl+O",   "Export",         "WAV 48k/16, MP3 V0, video (with/without subtitles), .srt -> Output folder"},

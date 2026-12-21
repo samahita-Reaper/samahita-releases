@@ -19,3 +19,4 @@ AutoSync - Export.lua
 autosync_supers.lua
 AutoSync - Compare video mix.lua
 AutoSync - Join items.lua
+Subtitles - Realign.lua

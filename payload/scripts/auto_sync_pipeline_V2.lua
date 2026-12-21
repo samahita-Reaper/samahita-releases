@@ -73,7 +73,6 @@ local LLM_REASONING  = "none"
 local ASR_BASE_URL   = os.getenv("SYNC_ELEVENLABS_BASE_URL") or ""
 -- Pre-flight sanity: warn if Dialogue and Dub total lengths differ by more than
 -- this ratio (1.40 = 40%). Likely means the wrong audio is loaded. Tune freely.
-local LEN_MISMATCH_RATIO = 1.40
 local ALIGN_MODE     = 0            -- 0 = start | 1 = medium (keep Gemini)
 -- Decalage global applique APRES le post-alignement, a tous les clips apparies.
 -- Defaut -70 ms : valeur retenue en production (le doublage sonne mieux
@@ -2488,41 +2487,7 @@ local function keychain_get(account) return PLAT.secret_get(account) end
 local function run_pipeline()
   timers_reset()
 
-  -- ── Pre-flight length check (before the long transcription) ──
-  -- If the Dialogue and Dub tracks differ a lot in total length, the wrong audio
-  -- is probably loaded. Ask before doing any expensive work. Skipped if a track
-  -- is missing/empty (e.g. Dialogue is about to be built from the video).
-  do
-    local function span(tr)
-      if not tr then return nil end
-      local n = reaper.CountTrackMediaItems(tr)
-      if n == 0 then return nil end
-      local mn, mx = math.huge, -math.huge
-      for i = 0, n - 1 do
-        local it = reaper.GetTrackMediaItem(tr, i)
-        local pp = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
-        local ee = pp + reaper.GetMediaItemInfo_Value(it, "D_LENGTH")
-        if pp < mn then mn = pp end
-        if ee > mx then mx = ee end
-      end
-      return mx - mn
-    end
-    local dlg = span(find_track_by_name(TRACK_VO_NAME))
-    local dub = span(find_track_by_name(TRACK_DUB_NAME))
-    if dlg and dub and dlg > 0 and dub > 0 then
-      local ratio = math.max(dlg, dub) / math.min(dlg, dub)
-      if ratio > LEN_MISMATCH_RATIO then
-        local function mmss(x) return string.format("%d:%02d", math.floor(x / 60), math.floor(x % 60)) end
-        local r = reaper.MB(string.format(
-          "The Dialogue and Dub audio lengths look very different:\n\n" ..
-          "    Dialogue : %s\n    Dub      : %s   (about %.0f%% difference)\n\n" ..
-          "This usually means the wrong audio is loaded.\nContinue anyway?",
-          mmss(dlg), mmss(dub), (ratio - 1) * 100),
-          "Samahita - Length check", 4)   -- 4 = Yes/No
-        if r ~= 6 then return end          -- 6 = Yes ; anything else cancels
-      end
-    end
-  end
+  -- (Pre-flight length check Dialogue/Dub removed 19/12: it stopped valid runs.)
 
   -- ── Existing transcript: reuse or redo (semantic runs only) ──
   -- If a transcript/cache already exists for this project, ask before working.
@@ -3078,10 +3043,6 @@ local function ch_dialog(msgtxt, title, kind)
   log("[CHAIN] window \"" .. title .. "\" answered automatically")
   if title == "Auto Sync — Complete" then ch_report("ok", msgtxt); return 1 end
   if title == "Samahita - existing transcript" then return 6 end              -- Oui : reutiliser
-  if title == "Samahita - Length check" then
-    ch_report("error", "Dialogue and Dub durations are very different: check the imported files")
-    return 7
-  end
   local low = (title .. " " .. msgtxt:sub(1, 200)):lower()
   for _, w in ipairs(CH_ERROR_WORDS) do
     if low:find(w, 1, true) then ch_report("error", title .. ": " .. msgtxt); break end

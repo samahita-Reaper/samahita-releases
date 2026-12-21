@@ -1023,4 +1023,233 @@ function M.refresh(o)
   return { srt = path, written = n, style_error = style_err, write_error = werr }
 end
 
+-- ════════════════════ recalage apres deplacement du Dub (19/12) ════════════════════
+-- Shift+Ctrl+Option+T : les sous-titres suivent les blocs du Dub deplaces / recoupes apres leur
+-- creation. Reference = AutoSync/subtitles/dub_items.json (blocs du Dub au moment des sous-titres,
+-- reecrit apres chaque recalage). Chaque debut / fin de sous-titre est rattache a un instant du
+-- FICHIER audio (source + point de depart du bloc), puis replace la ou cet instant se trouve
+-- maintenant. Ensuite, entre deux sous-titres qui n'ont pas bouge du meme ecart : trou de 0 a
+-- 2 images -> celui qui a le plus bouge est rallonge jusqu'a l'autre ; chevauchement -> il est
+-- raccourci jusqu'a l'autre.
+M.REALIGN_NEAR = 1.0        -- s : instant hors de tout bloc (ancienne reference) -> bloc le plus proche a moins de 1 s
+M.REALIGN_TRIM = 3.0        -- s : partie du fichier coupee depuis (bloc raccourci) -> bloc le plus proche a moins de 3 s
+M.REALIGN_GAP_FRAMES = 2
+M.REALIGN_TAIL = 0.25       -- s : parole minimale d'un sous-titre dans un bloc pour que ce bloc le tire
+
+local function src_key(p) return basename(p):lower() end
+
+-- t (timeline, ancienne reference) -> {source, instant dans le fichier}
+local function to_source(t, items)
+  local best, bd = nil, math.huge
+  for _, it in ipairs(items) do
+    local a, b = it.position, it.position + it.length
+    local d = (t < a) and (a - t) or (t > b) and (t - b) or 0
+    if d < bd then best, bd = it, d end
+    if d == 0 then break end
+  end
+  if not best or bd > M.REALIGN_NEAR then return nil end
+  local rate = (best.playrate and best.playrate ~= 0) and best.playrate or 1.0
+  return src_key(best.source), best.start_offset + (t - best.position) * rate
+end
+
+-- {source, instant} -> t dans la timeline actuelle
+local function to_timeline(key, s, items)
+  local best, bd = nil, math.huge
+  for _, it in ipairs(items) do
+    if src_key(it.source) == key then
+      local rate = (it.playrate and it.playrate ~= 0) and it.playrate or 1.0
+      local a, b = it.start_offset, it.start_offset + it.length * rate
+      local d = (s < a) and (a - s) or (s > b) and (s - b) or 0
+      if d < bd then best, bd = it, d end
+      if d == 0 then break end
+    end
+  end
+  if not best or bd > M.REALIGN_TRIM then return nil end
+  local rate = (best.playrate and best.playrate ~= 0) and best.playrate or 1.0
+  return best.position + (s - best.start_offset) / rate
+end
+
+-- Bloc actuel qui est le meme morceau du fichier que l'ancien bloc ob (meme source, plus grand
+-- recouvrement dans le fichier ; a defaut le plus proche a moins de REALIGN_TRIM). Les blocs qui se
+-- chevauchent (fondus) ne sont donc jamais confondus avec leur voisin.
+local function match_block(ob, cur)
+  local key = src_key(ob.source)
+  local ro = (ob.playrate and ob.playrate ~= 0) and ob.playrate or 1.0
+  local a0, b0 = ob.start_offset, ob.start_offset + ob.length * ro
+  local best, bo, near, nd = nil, 0, nil, math.huge
+  for _, it in ipairs(cur) do
+    if src_key(it.source) == key then
+      local r = (it.playrate and it.playrate ~= 0) and it.playrate or 1.0
+      local a, b = it.start_offset, it.start_offset + it.length * r
+      local ov = math.min(b, b0) - math.max(a, a0)
+      if ov > bo then best, bo = it, ov end
+      local d = (b < a0) and (a0 - b) or (a > b0) and (a - b0) or 0
+      if d < nd then near, nd = it, d end
+    end
+  end
+  if best then return best end
+  if near and nd <= M.REALIGN_TRIM then return near end
+end
+-- instant du fichier s (source de cb) -> timeline actuelle, par le bloc actuel cb
+local function on_block(cb, s)
+  local r = (cb.playrate and cb.playrate ~= 0) and cb.playrate or 1.0
+  return cb.position + (s - cb.start_offset) / r
+end
+
+-- cues : { {start=, ["end"]=, ...}, ... } (modifies en place). old / cur : blocs du Dub (meme forme que
+-- dub_items.json). Renvoie les comptes : moved, lost (audio introuvable), extended, trimmed.
+function M.realign_cues(cues, old, cur, fps)
+  local st = { moved = 0, lost = 0, extended = 0, trimmed = 0 }
+  local EPS = 0.0005
+  for _, c in ipairs(cues) do
+    local s0, e0 = c.start, c["end"]
+    c.delta = 0
+    -- Blocs ou le sous-titre a vraiment de la parole (>= REALIGN_TAIL, sinon le plus couvert) : le
+    -- debut suit le premier, la fin suit le dernier. Un bout de quelques ms dans le bloc voisin
+    -- (sous-titre colle au suivant) ne decide donc pas ou va la fin.
+    local first, last, bestA, bestO = nil, nil, nil, 0
+    for _, it in ipairs(old) do
+      local ov = math.min(e0, it.position + it.length) - math.max(s0, it.position)
+      if ov > bestO then bestA, bestO = it, ov end
+      if ov >= M.REALIGN_TAIL then
+        if not first or it.position < first.position then first = it end
+        if not last or it.position + it.length > last.position + last.length then last = it end
+      end
+    end
+    first, last = first or bestA, last or bestA
+    local ns, ne, cs, ce
+    if first then
+      local fb, lb = match_block(first, cur), match_block(last, cur)
+      if fb then
+        local p = on_block(fb, first.start_offset)                    -- debut de la voix du 1er bloc
+        ns = p - (first.position - s0); cs = math.max(ns, p)
+      end
+      if lb then
+        local rl = (last.playrate and last.playrate ~= 0) and last.playrate or 1.0
+        local q = on_block(lb, last.start_offset + last.length * rl)  -- fin de la voix du dernier bloc
+        ne = q + (e0 - (last.position + last.length)); ce = q
+      end
+    else
+      local k1, x1 = to_source(s0, old)
+      ns = k1 and to_timeline(k1, x1, cur)
+      local k2, x2 = to_source(e0, old)
+      ne = k2 and to_timeline(k2, x2, cur)
+    end
+    if not ns then
+      st.lost = st.lost + 1
+    else
+      if not ne or ne <= ns then ne = ns + (e0 - s0) end
+      c.start, c["end"], c.delta = ns, ne, ns - s0
+      c.cs = math.min(cs or ns, ne)                      -- partie avec voix : jamais coupee si on peut
+      c.ce = math.max(math.min(ce or ne, ne), c.cs)
+      if math.abs(ns - s0) > EPS or math.abs(ne - e0) > EPS then st.moved = st.moved + 1 end
+    end
+  end
+  table.sort(cues, function(a, b) return a.start < b.start end)
+  local frame = 1 / ((fps and fps > 0) and fps or 25.0)
+  for i = 1, #cues - 1 do
+    local a, b = cues[i], cues[i + 1]
+    if math.abs(a.delta - b.delta) > EPS then
+      local gap = b.start - a["end"]
+      if gap > EPS and gap <= M.REALIGN_GAP_FRAMES * frame + EPS then
+        -- micro-trou : celui qui a bouge est rallonge jusqu'a l'autre
+        if math.abs(b.delta) >= math.abs(a.delta) then b.start = a["end"] else a["end"] = b.start end
+        st.extended = st.extended + 1
+      elseif gap < -EPS then
+        -- chevauchement : on coupe d'abord la marge sans voix (de l'un ou de l'autre), jamais la voix
+        local cut
+        local ace = a.ce or a["end"]
+        local bcs = b.cs or b.start
+        if ace <= b.start then cut = b.start                -- la marge de a deborde : a s'arrete ou b commence
+        elseif bcs >= a["end"] then cut = a["end"]          -- la marge de b deborde : b commence ou a finit
+        elseif ace <= bcs then cut = math.max(b.start, math.min(a["end"], ace))
+        else cut = (ace + bcs) / 2 end                       -- les voix se chevauchent : on partage
+        a["end"], b.start = cut, cut
+        st.trimmed = st.trimmed + 1
+      end
+    end
+  end
+  return st
+end
+
+-- Blocs actuels de la piste Dub (meme forme que dub_items.json).
+function M.dub_track(proj)
+  local found = {}
+  for i = 0, reaper.CountTracks(proj) - 1 do
+    local tr = reaper.GetTrack(proj, i)
+    local _, name = reaper.GetTrackName(tr)
+    local l = (name or ""):lower()
+    if l == "dub" then return tr end
+    if l:find("dub", 1, true) then found[#found + 1] = tr end
+  end
+  if #found == 1 then return found[1] end
+end
+function M.dub_rows(tr)
+  local rows = {}
+  for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+    local it = reaper.GetTrackMediaItem(tr, i)
+    local take = reaper.GetActiveTake(it)
+    if take and not reaper.TakeIsMIDI(take) then
+      local src = reaper.GetMediaItemTake_Source(take)
+      if reaper.GetMediaSourceType(src, "") == "SECTION" then
+        local par = reaper.GetMediaSourceParent(src); if par then src = par end
+      end
+      local fn = reaper.GetMediaSourceFileName(src, "")
+      if fn and fn ~= "" then
+        rows[#rows + 1] = { position = reaper.GetMediaItemInfo_Value(it, "D_POSITION"),
+          length = reaper.GetMediaItemInfo_Value(it, "D_LENGTH"), source = fn,
+          start_offset = reaper.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS"),
+          take_vol = reaper.GetMediaItemTakeInfo_Value(take, "D_VOL"),
+          playrate = reaper.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE") }
+      end
+    end
+  end
+  return rows
+end
+function M.write_dub_rows(rows, path)
+  local out = {}
+  for _, x in ipairs(rows) do
+    out[#out + 1] = string.format('  {"position": %.6f, "length": %.6f, "source": "%s", ' ..
+      '"start_offset": %.6f, "take_vol": %.6f, "playrate": %.6f}', x.position, x.length,
+      (x.source:gsub("\\", "\\\\"):gsub('"', '\\"')), x.start_offset, x.take_vol or 1, x.playrate or 1)
+  end
+  local f = io.open(path, "w"); if not f then return nil, "cannot write " .. path end
+  f:write("[\n" .. table.concat(out, ",\n") .. "\n]\n"); f:close()
+  return true
+end
+
+-- Recalage dans REAPER. o = { proj, subs_dir, ffmpeg }. Renvoie les comptes, ou nil et l'erreur.
+function M.realign(o)
+  local proj, S = o.proj or 0, sep()
+  local ref = o.subs_dir .. S .. "dub_items.json"
+  local old = M.read_json(ref)
+  if not old or #old == 0 then return nil, "no reference of the Dub blocks (" .. ref .. ")" end
+  local str = M.find_track(proj)
+  if not str or reaper.CountTrackMediaItems(str) == 0 then return nil, "no subtitle on track \"" .. M.TRACK .. "\"" end
+  local dtr = M.dub_track(proj)
+  if not dtr then return nil, "Dub track not found" end
+  local cur = M.dub_rows(dtr)
+  if #cur == 0 then return nil, "the Dub track is empty" end
+  local cues = {}
+  for i = 0, reaper.CountTrackMediaItems(str) - 1 do
+    local it = reaper.GetTrackMediaItem(str, i)
+    local p = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
+    cues[#cues + 1] = { item = it, start = p, ["end"] = p + reaper.GetMediaItemInfo_Value(it, "D_LENGTH") }
+  end
+  local fps = M.video_fps(proj, o.ffmpeg)
+  local st = M.realign_cues(cues, old, cur, fps)
+  st.fps, st.total = fps, #cues
+  reaper.Undo_BeginBlock2(proj)
+  reaper.PreventUIRefresh(1)
+  for _, c in ipairs(cues) do
+    reaper.SetMediaItemInfo_Value(c.item, "D_POSITION", c.start)
+    reaper.SetMediaItemInfo_Value(c.item, "D_LENGTH", math.max(0.01, c["end"] - c.start))
+  end
+  reaper.PreventUIRefresh(-1)
+  reaper.UpdateArrange()
+  reaper.Undo_EndBlock2(proj, "Samahita: subtitles realigned on the Dub", -1)
+  M.write_dub_rows(cur, ref)       -- nouvelle reference : un 2e recalage ne decale pas deux fois
+  return st
+end
+
 return M
